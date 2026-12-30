@@ -24,20 +24,26 @@
 
 namespace {
     // -------------------------------------------------------------------------
-    // Low-latency lock-free SPSC stereo PCM ring buffer with:
-    //  1) Adaptive chunk-aware thresholds (auto-sizes for 30 FPS vs 60 Hz chunks)
-    //  2) 4-point Catmull-Rom cubic Hermite resampler (crisp, zero aliasing hiss)
-    //  3) Dynamic Rate Control (DRC ±0.8%) to glue ring fill to target latency
-    //     so audio NEVER underruns, NEVER hard-skips, and NEVER drifts out of sync!
+    // Ultra-low-latency lock-free SPSC stereo PCM ring buffer with:
+    //  1) Three selectable profiles (0=ultra_low/Nol Delay, 1=balanced, 2=safe)
+    //  2) Zero-drop 4-point Catmull-Rom cubic Hermite resampler (continuous phase)
+    //  3) Dynamic Rate Control (DRC ±0.8%) keeping ring glued to target latency
+    //  4) Soft-limiter + smoothed master volume gain (click-free live control)
     // -------------------------------------------------------------------------
     constexpr size_t AUDIO_RING_FRAMES = 16384;         // Power of 2 (~341 ms @ 48 kHz)
     constexpr size_t AUDIO_RING_MASK = AUDIO_RING_FRAMES - 1;
-    constexpr size_t AUDIO_CROSSFADE_FRAMES = 256;      // ~5.3 ms smooth blend (click-free recovery)
+    constexpr size_t AUDIO_CROSSFADE_FRAMES = 192;      // ~4.0 ms smooth blend (click-free recovery)
 
-    // Initial defaults tuned for 30 FPS (~33.4 ms) chunk delivery @ 48 kHz
-    std::atomic<size_t> g_audio_prebuffer_frames{2112}; // ~44 ms
-    std::atomic<size_t> g_audio_target_frames{2496};    // ~52 ms
-    std::atomic<size_t> g_audio_max_latency_frames{5760}; // ~120 ms emergency ceiling
+    // Default = ultra_low (Fokus Nol Delay) tuned for 30 FPS (~33.4 ms) chunk delivery @ 48 kHz
+    std::atomic<int> g_audio_mode{0};                   // 0=ultra_low, 1=balanced, 2=safe
+    std::atomic<float> g_audio_target_gain{1.0f};       // 0.0..1.5 master volume
+    std::atomic<bool> g_audio_muted{false};
+    std::atomic<bool> g_audio_reopen_req{false};
+    std::atomic<bool> g_audio_retune_req{false};
+
+    std::atomic<size_t> g_audio_prebuffer_frames{960};  // ~20 ms @ 48 kHz
+    std::atomic<size_t> g_audio_target_frames{1248};    // ~26 ms @ 48 kHz
+    std::atomic<size_t> g_audio_max_latency_frames{2640}; // ~55 ms emergency ceiling
     std::atomic<int32_t> g_audio_in_rate{44100};
     std::atomic<int32_t> g_audio_out_rate{48000};
     std::atomic<bool> g_audio_chunk_30fps{true};
@@ -52,17 +58,21 @@ namespace {
     // Audio thread state (consumer only)
     int16_t g_last_l = 0;
     int16_t g_last_r = 0;
+    float g_smooth_gain = 1.0f;
     size_t g_reprime_fade_left = 0;
     uint32_t g_underrun_streak = 0;
     int32_t g_last_xrun_count = 0;
-    int32_t g_hal_burst_frames = 256;
-    int32_t g_hal_buf_frames = 768;
+    int32_t g_hal_burst_frames = 192;
+    int32_t g_hal_buf_frames = 384;
+    double g_last_core_sample_rate = 44100.0;
+    std::chrono::steady_clock::time_point g_last_xrun_up_time{};
+    std::chrono::steady_clock::time_point g_last_xrun_seen_time{};
 
     // Emulation thread resampler + DRC state (producer only)
     double g_resample_phase = 0.0;
     float g_hist_l[4] = {0.f, 0.f, 0.f, 0.f};
     float g_hist_r[4] = {0.f, 0.f, 0.f, 0.f};
-    int g_hist_count = 0;
+    bool g_hist_seeded = false;
     double g_drc_ema = 0.0;
     double g_chunk_ms_ema = 33.367;
 
@@ -74,19 +84,40 @@ namespace {
         return AUDIO_RING_FRAMES - (g_ring_write.load(std::memory_order_relaxed) - g_ring_read.load(std::memory_order_acquire));
     }
 
+    inline int audio_base_burst_mult(int mode) {
+        return (mode == 2) ? 4 : (mode == 1) ? 3 : 2;
+    }
+
+    inline int audio_max_burst_mult(int mode) {
+        return (mode == 2) ? 6 : (mode == 1) ? 5 : 4;
+    }
+
     inline void update_audio_thresholds(int32_t actualRate, bool chunk30fps) {
         if (actualRate < 16000 || actualRate > 96000) actualRate = 48000;
-        // At 30 FPS, retro_run() emits ~33.4 ms chunks once per frame; keep prebuf > 1 chunk
-        // so the ring NEVER drains dry between frames. For 60 Hz chunks (~16.7 ms), tighten further.
-        const int64_t preMs = chunk30fps ? 44 : 26;
-        const int64_t tgtMs = chunk30fps ? 52 : 34;
-        const int64_t maxMs = chunk30fps ? 120 : 85;
+        const int mode = g_audio_mode.load(std::memory_order_relaxed);
+        int64_t preMs, tgtMs, maxMs;
+        if (mode == 2) {
+            // safe (Anti-Gremesek)
+            preMs = chunk30fps ? 48 : 32;
+            tgtMs = chunk30fps ? 58 : 40;
+            maxMs = chunk30fps ? 120 : 85;
+        } else if (mode == 1) {
+            // balanced (Seimbang)
+            preMs = chunk30fps ? 34 : 22;
+            tgtMs = chunk30fps ? 42 : 28;
+            maxMs = chunk30fps ? 85 : 60;
+        } else {
+            // ultra_low (Fokus Nol Delay — default)
+            preMs = chunk30fps ? 20 : 14;
+            tgtMs = chunk30fps ? 26 : 18;
+            maxMs = chunk30fps ? 55 : 42;
+        }
         size_t prebuf = (size_t)((int64_t)actualRate * preMs / 1000);
         size_t target = (size_t)((int64_t)actualRate * tgtMs / 1000);
         size_t maxLat = (size_t)((int64_t)actualRate * maxMs / 1000);
-        g_audio_prebuffer_frames.store(std::min<size_t>(4096, std::max<size_t>(768, prebuf)), std::memory_order_relaxed);
-        g_audio_target_frames.store(std::min<size_t>(4608, std::max<size_t>(1024, target)), std::memory_order_relaxed);
-        g_audio_max_latency_frames.store(std::min<size_t>(8192, std::max<size_t>(2560, maxLat)), std::memory_order_relaxed);
+        g_audio_prebuffer_frames.store(std::min<size_t>(4096, std::max<size_t>(384, prebuf)), std::memory_order_relaxed);
+        g_audio_target_frames.store(std::min<size_t>(4608, std::max<size_t>(512, target)), std::memory_order_relaxed);
+        g_audio_max_latency_frames.store(std::min<size_t>(8192, std::max<size_t>(1536, maxLat)), std::memory_order_relaxed);
         g_audio_chunk_30fps.store(chunk30fps, std::memory_order_relaxed);
     }
 
@@ -103,7 +134,7 @@ namespace {
         g_underrun_streak = 0;
         g_resample_phase = 0.0;
         for (int i = 0; i < 4; ++i) { g_hist_l[i] = 0.f; g_hist_r[i] = 0.f; }
-        g_hist_count = 0;
+        g_hist_seeded = false;
         g_drc_ema = 0.0;
     }
 
@@ -113,10 +144,16 @@ namespace {
         g_resample_reset_req.store(true, std::memory_order_release);
     }
 
-    inline int16_t clamp_pcm16_f(float v) {
-        if (v > 32767.f) return 32767;
-        if (v < -32768.f) return -32768;
-        return (int16_t)std::lrintf(v);
+    inline int16_t soft_clip_pcm16(float v) {
+        // Gentle soft-knee limiter above ~88% full-scale prevents harsh digital clipping ("gremesek")
+        constexpr float KNEE = 28835.0f; // 0.88 * 32767
+        constexpr float MAXV = 32767.0f;
+        float av = std::fabs(v);
+        if (av <= KNEE) return (int16_t)std::lrintf(v);
+        float sign = (v >= 0.0f) ? 1.0f : -1.0f;
+        float excess = (av - KNEE) / (MAXV - KNEE);
+        float compressed = KNEE + (MAXV - KNEE) * (excess / (1.0f + excess));
+        return (int16_t)std::lrintf(sign * std::min(MAXV, compressed));
     }
 
     // 4-point Catmull-Rom cubic Hermite interpolation (eliminates linear resampling hiss/crackle)
@@ -133,7 +170,7 @@ namespace {
         if (g_resample_reset_req.exchange(false, std::memory_order_acq_rel)) {
             g_resample_phase = 0.0;
             for (int i = 0; i < 4; ++i) { g_hist_l[i] = 0.f; g_hist_r[i] = 0.f; }
-            g_hist_count = 0;
+            g_hist_seeded = false;
             g_drc_ema = 0.0;
         }
         size_t w = g_ring_write.load(std::memory_order_relaxed);
@@ -156,15 +193,16 @@ namespace {
                 double err = ((double)fill - target) / target;
                 if (err > 1.0) err = 1.0;
                 if (err < -1.0) err = -1.0;
-                // Deadband ±6% keeps pitch dead-pure at steady state
-                if (std::fabs(err) < 0.06) err = 0.0;
-                g_drc_ema = g_drc_ema * 0.92 + err * 0.08;
+                // Deadband ±5% keeps pitch dead-pure at steady state
+                if (std::fabs(err) < 0.05) err = 0.0;
+                g_drc_ema = g_drc_ema * 0.90 + err * 0.10;
                 drc = std::max(-0.008, std::min(0.008, g_drc_ema * 0.008));
             }
         }
 
         if (in_rate == out_rate && std::fabs(drc) < 0.0001) {
-            // Fast bit-exact copy path when sample rates match and ring is centered
+            // Fast bit-exact copy path: keep phase reset to 0.0 so transitioning back to DRC never clicks!
+            g_resample_phase = 0.0;
             size_t to_write = std::min(frames, free_space);
             for (size_t i = 0; i < to_write; ++i) {
                 size_t idx = ((w + i) & AUDIO_RING_MASK) * 2;
@@ -172,29 +210,33 @@ namespace {
                 int16_t r_s = frames_data[i * 2 + 1];
                 g_audio_ring[idx] = l;
                 g_audio_ring[idx + 1] = r_s;
-                g_hist_l[0] = g_hist_l[1]; g_hist_l[1] = g_hist_l[2]; g_hist_l[2] = g_hist_l[3]; g_hist_l[3] = (float)l;
-                g_hist_r[0] = g_hist_r[1]; g_hist_r[1] = g_hist_r[2]; g_hist_r[2] = g_hist_r[3]; g_hist_r[3] = (float)r_s;
-                if (g_hist_count < 4) g_hist_count++;
+                if (!g_hist_seeded) {
+                    for (int k = 0; k < 4; ++k) { g_hist_l[k] = (float)l; g_hist_r[k] = (float)r_s; }
+                    g_hist_seeded = true;
+                } else {
+                    g_hist_l[0] = g_hist_l[1]; g_hist_l[1] = g_hist_l[2]; g_hist_l[2] = g_hist_l[3]; g_hist_l[3] = (float)l;
+                    g_hist_r[0] = g_hist_r[1]; g_hist_r[1] = g_hist_r[2]; g_hist_r[2] = g_hist_r[3]; g_hist_r[3] = (float)r_s;
+                }
             }
             g_ring_write.store(w + to_write, std::memory_order_release);
             return;
         }
 
-        // Precision phase-accumulating 4-point Hermite resampler + DRC
+        // Precision phase-accumulating 4-point Hermite resampler + DRC (zero dropped samples on start)
         double step = ((double)in_rate / (double)out_rate) * (1.0 + drc);
         size_t written = 0;
         for (size_t i = 0; i < frames; ++i) {
             float cur_l = (float)frames_data[i * 2];
             float cur_r = (float)frames_data[i * 2 + 1];
-            g_hist_l[0] = g_hist_l[1]; g_hist_l[1] = g_hist_l[2]; g_hist_l[2] = g_hist_l[3]; g_hist_l[3] = cur_l;
-            g_hist_r[0] = g_hist_r[1]; g_hist_r[1] = g_hist_r[2]; g_hist_r[2] = g_hist_r[3]; g_hist_r[3] = cur_r;
-            if (g_hist_count < 4) {
-                g_hist_count++;
-                continue;
+            if (!g_hist_seeded) {
+                for (int k = 0; k < 4; ++k) { g_hist_l[k] = cur_l; g_hist_r[k] = cur_r; }
+                g_hist_seeded = true;
+            } else {
+                g_hist_l[0] = g_hist_l[1]; g_hist_l[1] = g_hist_l[2]; g_hist_l[2] = g_hist_l[3]; g_hist_l[3] = cur_l;
+                g_hist_r[0] = g_hist_r[1]; g_hist_r[1] = g_hist_r[2]; g_hist_r[2] = g_hist_r[3]; g_hist_r[3] = cur_r;
             }
             while (g_resample_phase < 1.0) {
                 if (written >= free_space) {
-                    // Stop cleanly WITHOUT corrupting fractional phase!
                     if (written > 0) g_ring_write.store(w + written, std::memory_order_release);
                     return;
                 }
@@ -202,8 +244,8 @@ namespace {
                 float sl = hermite4(g_hist_l[0], g_hist_l[1], g_hist_l[2], g_hist_l[3], frac);
                 float sr = hermite4(g_hist_r[0], g_hist_r[1], g_hist_r[2], g_hist_r[3], frac);
                 size_t idx = ((w + written) & AUDIO_RING_MASK) * 2;
-                g_audio_ring[idx] = clamp_pcm16_f(sl);
-                g_audio_ring[idx + 1] = clamp_pcm16_f(sr);
+                g_audio_ring[idx] = soft_clip_pcm16(sl);
+                g_audio_ring[idx + 1] = soft_clip_pcm16(sr);
                 written++;
                 g_resample_phase += step;
             }
@@ -222,6 +264,8 @@ namespace {
     struct AAudioStreamBuilder;
     constexpr int32_t AAUDIO_OK_VAL = 0;
     constexpr int32_t AAUDIO_FORMAT_PCM_I16_VAL = 1;
+    constexpr int32_t AAUDIO_SHARING_EXCLUSIVE_VAL = 0;
+    constexpr int32_t AAUDIO_SHARING_SHARED_VAL = 1;
     constexpr int32_t AAUDIO_PERF_NONE_VAL = 10;
     constexpr int32_t AAUDIO_PERF_LOW_LATENCY_VAL = 12;
     constexpr int32_t AAUDIO_USAGE_GAME_VAL = 14;
@@ -229,9 +273,11 @@ namespace {
     constexpr int32_t AAUDIO_CALLBACK_RESULT_CONTINUE_VAL = 0;
 
     using aaudio_data_cb_t = int32_t (*)(AAudioStream*, void*, void*, int32_t);
+    using aaudio_error_cb_t = void (*)(AAudioStream*, void*, int32_t);
     using fn_create_builder = int32_t (*)(AAudioStreamBuilder**);
     using fn_set_i32 = void (*)(AAudioStreamBuilder*, int32_t);
     using fn_set_data_cb = void (*)(AAudioStreamBuilder*, aaudio_data_cb_t, void*);
+    using fn_set_error_cb = void (*)(AAudioStreamBuilder*, aaudio_error_cb_t, void*);
     using fn_open_stream = int32_t (*)(AAudioStreamBuilder*, AAudioStream**);
     using fn_delete_builder = int32_t (*)(AAudioStreamBuilder*);
     using fn_start = int32_t (*)(AAudioStream*);
@@ -245,10 +291,12 @@ namespace {
     fn_set_i32 p_aaudio_set_rate = nullptr;
     fn_set_i32 p_aaudio_set_channels = nullptr;
     fn_set_i32 p_aaudio_set_format = nullptr;
+    fn_set_i32 p_aaudio_set_sharing = nullptr;
     fn_set_i32 p_aaudio_set_perf = nullptr;
     fn_set_i32 p_aaudio_set_usage = nullptr;
     fn_set_i32 p_aaudio_set_capacity = nullptr;
     fn_set_data_cb p_aaudio_set_data_cb = nullptr;
+    fn_set_error_cb p_aaudio_set_error_cb = nullptr;
     fn_open_stream p_aaudio_open = nullptr;
     fn_delete_builder p_aaudio_delete_builder = nullptr;
     fn_start p_aaudio_start = nullptr;
@@ -259,6 +307,12 @@ namespace {
     fn_set_stream_i32 p_aaudio_set_buf_size = nullptr;
 
     std::atomic<bool> g_paused{false};
+
+    void aaudio_error_callback(AAudioStream*, void*, int32_t error) {
+        // Defer stream reopen off the audio thread (e.g. headset/Bluetooth disconnect)
+        LOGI("AAudio error callback (%d) -> scheduling safe reopen", error);
+        g_audio_reopen_req.store(true, std::memory_order_release);
+    }
 
     int32_t aaudio_data_callback(AAudioStream*, void*, void *audioData, int32_t numFrames) {
         auto *out = static_cast<int16_t*>(audioData);
@@ -288,9 +342,12 @@ namespace {
             return AAUDIO_CALLBACK_RESULT_CONTINUE_VAL;
         }
 
-        size_t prebuf = g_audio_prebuffer_frames.load(std::memory_order_relaxed);
-        size_t target = g_audio_target_frames.load(std::memory_order_relaxed);
-        size_t maxLat = g_audio_max_latency_frames.load(std::memory_order_relaxed);
+        const float targetGain = g_audio_muted.load(std::memory_order_relaxed)
+            ? 0.0f
+            : g_audio_target_gain.load(std::memory_order_relaxed);
+        const size_t prebuf = g_audio_prebuffer_frames.load(std::memory_order_relaxed);
+        const size_t target = g_audio_target_frames.load(std::memory_order_relaxed);
+        const size_t maxLat = g_audio_max_latency_frames.load(std::memory_order_relaxed);
 
         size_t avail = ring_available_read();
         if (!g_audio_primed.load(std::memory_order_acquire)) {
@@ -311,7 +368,7 @@ namespace {
         bool did_fade = (g_reprime_fade_left > 0);
         int16_t fade_l = g_last_l;
         int16_t fade_r = g_last_r;
-        // Emergency safety valve only (DRC keeps ring glued to target during normal play)
+        // Emergency safety valve only (DRC keeps ring glued tightly to target)
         if (avail > maxLat) {
             size_t skip = avail - target;
             r += skip;
@@ -320,11 +377,15 @@ namespace {
             g_reprime_fade_left = AUDIO_CROSSFADE_FRAMES;
         }
 
-        size_t to_read = std::min(avail, (size_t)numFrames);
+        const size_t to_read = std::min(avail, (size_t)numFrames);
         for (size_t i = 0; i < to_read; ++i) {
             size_t idx = ((r + i) & AUDIO_RING_MASK) * 2;
-            int16_t sl = g_audio_ring[idx];
-            int16_t sr = g_audio_ring[idx + 1];
+            // Smooth per-sample gain ramp eliminates clicks when changing volume/mute
+            g_smooth_gain += (targetGain - g_smooth_gain) * 0.015f;
+            float fl = (float)g_audio_ring[idx] * g_smooth_gain;
+            float fr = (float)g_audio_ring[idx + 1] * g_smooth_gain;
+            int16_t sl = soft_clip_pcm16(fl);
+            int16_t sr = soft_clip_pcm16(fr);
             if (did_fade && g_reprime_fade_left > 0) {
                 size_t done = AUDIO_CROSSFADE_FRAMES - g_reprime_fade_left + 1;
                 int32_t w_new = (int32_t)done;
@@ -344,7 +405,7 @@ namespace {
             g_underrun_streak = 0;
         }
         if (to_read < (size_t)numFrames) {
-            // Smooth exponential decay on underrun prevents pop/static ("gremesek")
+            // Immediate smooth exponential decay on underrun prevents pop/static ("gremesek")
             for (size_t i = to_read; i < (size_t)numFrames; ++i) {
                 g_last_l = (int16_t)((g_last_l * 31) / 32);
                 g_last_r = (int16_t)((g_last_r * 31) / 32);
@@ -353,7 +414,8 @@ namespace {
             }
             if (to_read == 0) {
                 g_underrun_streak++;
-                if (g_underrun_streak >= 3) {
+                // Re-prime cleanly after 2 empty callbacks (eliminates robotic buzz tail)
+                if (g_underrun_streak >= 2) {
                     g_audio_primed.store(false, std::memory_order_release);
                     g_reprime_fade_left = AUDIO_CROSSFADE_FRAMES;
                     g_underrun_streak = 0;
@@ -379,10 +441,12 @@ namespace {
         p_aaudio_set_rate = (fn_set_i32)dlsym(g_aaudio_lib, "AAudioStreamBuilder_setSampleRate");
         p_aaudio_set_channels = (fn_set_i32)dlsym(g_aaudio_lib, "AAudioStreamBuilder_setChannelCount");
         p_aaudio_set_format = (fn_set_i32)dlsym(g_aaudio_lib, "AAudioStreamBuilder_setFormat");
+        p_aaudio_set_sharing = (fn_set_i32)dlsym(g_aaudio_lib, "AAudioStreamBuilder_setSharingMode");
         p_aaudio_set_perf = (fn_set_i32)dlsym(g_aaudio_lib, "AAudioStreamBuilder_setPerformanceMode");
         p_aaudio_set_usage = (fn_set_i32)dlsym(g_aaudio_lib, "AAudioStreamBuilder_setUsage");
         p_aaudio_set_capacity = (fn_set_i32)dlsym(g_aaudio_lib, "AAudioStreamBuilder_setBufferCapacityInFrames");
         p_aaudio_set_data_cb = (fn_set_data_cb)dlsym(g_aaudio_lib, "AAudioStreamBuilder_setDataCallback");
+        p_aaudio_set_error_cb = (fn_set_error_cb)dlsym(g_aaudio_lib, "AAudioStreamBuilder_setErrorCallback");
         p_aaudio_open = (fn_open_stream)dlsym(g_aaudio_lib, "AAudioStreamBuilder_openStream");
         p_aaudio_delete_builder = (fn_delete_builder)dlsym(g_aaudio_lib, "AAudioStreamBuilder_delete");
         p_aaudio_start = (fn_start)dlsym(g_aaudio_lib, "AAudioStream_requestStart");
@@ -396,18 +460,20 @@ namespace {
                p_aaudio_delete_builder && p_aaudio_start && p_aaudio_close;
     }
 
-    bool open_aaudio_stream(int32_t perfMode) {
+    bool open_aaudio_stream(int32_t perfMode, int32_t sharingMode) {
         AAudioStreamBuilder *builder = nullptr;
         if (p_aaudio_create(&builder) != AAUDIO_OK_VAL || !builder) return false;
-        // Let Android select its native hardware sample rate (usually 48 kHz) so the fast MMAP
-        // path activates cleanly; our 4-point Hermite DRC resampler handles conversion silently.
+        // Let Android select its native hardware sample rate (usually 48 kHz) for fast MMAP path;
+        // our zero-drop 4-point Hermite DRC resampler handles conversion silently.
         p_aaudio_set_rate(builder, AAUDIO_UNSPECIFIED_VAL);
         p_aaudio_set_channels(builder, 2);
         p_aaudio_set_format(builder, AAUDIO_FORMAT_PCM_I16_VAL);
+        if (p_aaudio_set_sharing) p_aaudio_set_sharing(builder, sharingMode);
         if (p_aaudio_set_perf) p_aaudio_set_perf(builder, perfMode);
         if (p_aaudio_set_usage) p_aaudio_set_usage(builder, AAUDIO_USAGE_GAME_VAL);
         if (p_aaudio_set_capacity) p_aaudio_set_capacity(builder, 4096);
         p_aaudio_set_data_cb(builder, aaudio_data_callback, nullptr);
+        if (p_aaudio_set_error_cb) p_aaudio_set_error_cb(builder, aaudio_error_callback, nullptr);
 
         bool ok = (p_aaudio_open(builder, &g_audio_stream) == AAUDIO_OK_VAL && g_audio_stream != nullptr);
         p_aaudio_delete_builder(builder);
@@ -417,18 +483,25 @@ namespace {
     void init_audio(double sampleRate) {
         close_audio();
         ring_reset_hard();
+        g_audio_reopen_req.store(false, std::memory_order_release);
+        g_last_core_sample_rate = (sampleRate >= 16000.0 && sampleRate <= 96000.0) ? sampleRate : 44100.0;
         if (!load_aaudio()) {
             LOGI("AAudio unavailable on this API level; continuing muted");
             return;
         }
-        int32_t coreRate = (sampleRate >= 16000.0 && sampleRate <= 96000.0) ? (int32_t)std::lround(sampleRate) : 44100;
+        int32_t coreRate = (int32_t)std::lround(g_last_core_sample_rate);
         g_audio_in_rate.store(coreRate, std::memory_order_relaxed);
 
-        // Prefer true LOW_LATENCY fast-path (~12-16 ms HAL); fall back gracefully to NONE if refused
-        bool usedLowLat = open_aaudio_stream(AAUDIO_PERF_LOW_LATENCY_VAL);
+        // Prefer true EXCLUSIVE + LOW_LATENCY fast-path (lowest jitter/delay),
+        // fall back cleanly to SHARED + LOW_LATENCY, then PERF_NONE if refused.
+        bool usedLowLat = open_aaudio_stream(AAUDIO_PERF_LOW_LATENCY_VAL, AAUDIO_SHARING_EXCLUSIVE_VAL);
+        bool usedExclusive = usedLowLat;
         if (!usedLowLat) {
-            LOGI("AAudio LOW_LATENCY refused, falling back to PERF_NONE");
-            if (!open_aaudio_stream(AAUDIO_PERF_NONE_VAL)) {
+            usedLowLat = open_aaudio_stream(AAUDIO_PERF_LOW_LATENCY_VAL, AAUDIO_SHARING_SHARED_VAL);
+        }
+        if (!usedLowLat) {
+            LOGI("AAudio LOW_LATENCY refused, falling back to PERF_NONE SHARED");
+            if (!open_aaudio_stream(AAUDIO_PERF_NONE_VAL, AAUDIO_SHARING_SHARED_VAL)) {
                 LOGE("AAudio openStream failed");
                 g_audio_stream = nullptr;
                 return;
@@ -439,7 +512,9 @@ namespace {
         if (burst <= 0) burst = 192;
         g_hal_burst_frames = burst;
         g_last_xrun_count = p_aaudio_get_xruns ? p_aaudio_get_xruns(g_audio_stream) : 0;
-        int32_t desired = std::min(2048, std::max(576, burst * 3));
+        const int mode = g_audio_mode.load(std::memory_order_relaxed);
+        const int baseMult = audio_base_burst_mult(mode);
+        int32_t desired = std::min(2048, std::max(burst * 2, burst * baseMult));
         g_hal_buf_frames = desired;
         if (p_aaudio_set_buf_size) {
             p_aaudio_set_buf_size(g_audio_stream, desired);
@@ -448,12 +523,21 @@ namespace {
         if (actualRate < 16000 || actualRate > 96000) actualRate = coreRate;
         g_audio_out_rate.store(actualRate, std::memory_order_relaxed);
 
+        auto now = std::chrono::steady_clock::now();
+        g_last_xrun_up_time = now;
+        g_last_xrun_seen_time = now;
+
+        // Seed smooth gain immediately to avoid fade-in lag at boot
+        g_smooth_gain = g_audio_muted.load(std::memory_order_relaxed)
+            ? 0.0f
+            : g_audio_target_gain.load(std::memory_order_relaxed);
+
         // Default to 30 FPS chunk thresholds; onDrawFrame() auto-tightens if core emits 16.7 ms chunks
         g_chunk_ms_ema = 33.367;
         update_audio_thresholds(actualRate, true);
 
-        LOGI("AAudio opened (lowLat=%d): core=%dHz hal=%dHz burst=%d buf=%d prebuf=%zu target=%zu max=%zu",
-             usedLowLat ? 1 : 0, coreRate, actualRate, burst, desired,
+        LOGI("AAudio opened (mode=%d lowLat=%d excl=%d): core=%dHz hal=%dHz burst=%d buf=%d pre=%zu tgt=%zu max=%zu",
+             mode, usedLowLat ? 1 : 0, usedExclusive ? 1 : 0, coreRate, actualRate, burst, desired,
              g_audio_prebuffer_frames.load(), g_audio_target_frames.load(), g_audio_max_latency_frames.load());
         p_aaudio_start(g_audio_stream);
     }
@@ -534,7 +618,7 @@ namespace {
     // never drift to 2x speed or 0.5x slow motion regardless of libppsspp_libretro build behavior.
     constexpr int64_t PSP_DEFAULT_TICK_NS = 16683350LL; // 59.940 Hz VBlank
     constexpr int64_t PSP_30FPS_TICK_NS   = 33366700LL; // 29.970 Hz native LEGO Indiana Jones FPS
-    constexpr int64_t PSP_JITTER_NS       =  2500000LL; // 2.5 ms tolerance avoids missing a 16.7 ms vsync slot
+    constexpr int64_t PSP_JITTER_NS       =  4500000LL; // 4.5 ms tolerance avoids missing vsync #2 on 60 Hz displays
     constexpr int64_t PSP_MIN_STEP_NS     =  4000000LL; // 4.0 ms lower clamp for partial audio batches
     constexpr int64_t PSP_MAX_STEP_NS     = 66733400LL; // 66.7 ms upper clamp (~2 frames @ 30 FPS)
     constexpr int64_t PSP_MAX_LAG_NS      = 66733400LL; // Prevent fast-forward catch-up burst after stall
@@ -1153,6 +1237,18 @@ RETRO_JNI(void, setTargetFps)(JNIEnv*, jobject, jint fps) {
     LOGI("Target system FPS configured: %d (fallback tick=%lldns)", safeFps, (long long)PSP_30FPS_TICK_NS);
 }
 
+RETRO_JNI(void, setAudioConfig)(JNIEnv*, jobject, jint mode, jfloat volume, jboolean muted) {
+    int safeMode = (mode < 0) ? 0 : (mode > 2 ? 2 : mode);
+    float safeVol = (volume < 0.0f) ? 0.0f : (volume > 1.5f ? 1.5f : volume);
+    int prevMode = g_audio_mode.exchange(safeMode, std::memory_order_relaxed);
+    g_audio_target_gain.store(safeVol, std::memory_order_relaxed);
+    g_audio_muted.store(muted, std::memory_order_relaxed);
+    if (prevMode != safeMode) {
+        g_audio_retune_req.store(true, std::memory_order_release);
+    }
+    LOGI("Audio config updated: mode=%d vol=%.2f muted=%d", safeMode, safeVol, muted ? 1 : 0);
+}
+
 RETRO_JNI(void, setCoreVar)(JNIEnv *env, jobject, jstring key, jstring value) {
     std::lock_guard<std::mutex> lock(g_mutex);
     std::string k = jstring_to_std(env, key);
@@ -1289,6 +1385,23 @@ RETRO_JNI(void, onDrawFrame)(JNIEnv*, jobject) {
         apply_auto_native_vars_locked();
     }
 
+    if (g_audio_reopen_req.exchange(false, std::memory_order_acq_rel)) {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        init_audio(g_last_core_sample_rate);
+    } else if (g_audio_retune_req.exchange(false, std::memory_order_acq_rel)) {
+        int mode = g_audio_mode.load(std::memory_order_relaxed);
+        int32_t outRate = g_audio_out_rate.load(std::memory_order_relaxed);
+        bool chunk30 = g_audio_chunk_30fps.load(std::memory_order_relaxed);
+        update_audio_thresholds(outRate, chunk30);
+        if (g_audio_stream && p_aaudio_set_buf_size && g_hal_burst_frames > 0) {
+            int32_t desired = std::min(2048, std::max(g_hal_burst_frames * 2, g_hal_burst_frames * audio_base_burst_mult(mode)));
+            g_hal_buf_frames = desired;
+            p_aaudio_set_buf_size(g_audio_stream, desired);
+        }
+        g_audio_primed.store(false, std::memory_order_release);
+        g_last_xrun_seen_time = std::chrono::steady_clock::now();
+    }
+
     auto now = std::chrono::steady_clock::now();
     int64_t callDtNs = 16666667LL;
     if (!g_clock_ready.load(std::memory_order_acquire)) {
@@ -1340,16 +1453,31 @@ RETRO_JNI(void, onDrawFrame)(JNIEnv*, jobject) {
         }
     }
 
-    // Dynamic AAudio HAL buffer tuning off the real-time thread (safe on all MediaTek/Unisoc ROMs)
+    // Bidirectional self-healing AAudio HAL buffer tuning off the real-time thread:
+    // steps UP +1 burst on XRun spikes (with cooldown) and gently steps back DOWN toward base
+    // (2x burst in ultra_low) after 8s clean so a single hitch never locks latency high permanently.
     if (g_audio_stream && p_aaudio_get_xruns && p_aaudio_set_buf_size && g_hal_burst_frames > 0) {
+        const int mode = g_audio_mode.load(std::memory_order_relaxed);
+        const int32_t minBuf = std::max(g_hal_burst_frames * 2, g_hal_burst_frames * audio_base_burst_mult(mode));
+        const int32_t maxBuf = std::min(3072, std::max(minBuf, g_hal_burst_frames * audio_max_burst_mult(mode)));
         int32_t xruns = p_aaudio_get_xruns(g_audio_stream);
         if (xruns > g_last_xrun_count) {
             g_last_xrun_count = xruns;
-            int32_t maxBuf = std::min(3072, std::max(1024, g_hal_burst_frames * 6));
-            if (g_hal_buf_frames < maxBuf) {
+            g_last_xrun_seen_time = runEnd;
+            int64_t sinceUpMs = std::chrono::duration_cast<std::chrono::milliseconds>(runEnd - g_last_xrun_up_time).count();
+            if (sinceUpMs >= 600 && g_hal_buf_frames < maxBuf) {
                 g_hal_buf_frames = std::min(maxBuf, g_hal_buf_frames + g_hal_burst_frames);
                 p_aaudio_set_buf_size(g_audio_stream, g_hal_buf_frames);
-                LOGI("AAudio XRun=%d -> tuned buf=%d frames", xruns, g_hal_buf_frames);
+                g_last_xrun_up_time = runEnd;
+                LOGI("AAudio XRun=%d -> bumped buf=%d frames", xruns, g_hal_buf_frames);
+            }
+        } else if (g_hal_buf_frames > minBuf) {
+            int64_t cleanMs = std::chrono::duration_cast<std::chrono::milliseconds>(runEnd - g_last_xrun_seen_time).count();
+            if (cleanMs >= 8000) {
+                g_hal_buf_frames = std::max(minBuf, g_hal_buf_frames - g_hal_burst_frames);
+                p_aaudio_set_buf_size(g_audio_stream, g_hal_buf_frames);
+                g_last_xrun_seen_time = runEnd;
+                LOGI("AAudio clean 8s -> tightened buf=%d frames", g_hal_buf_frames);
             }
         }
     }

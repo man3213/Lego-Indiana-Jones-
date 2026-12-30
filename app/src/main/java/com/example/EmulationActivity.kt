@@ -62,6 +62,9 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import com.example.data.DeviceProfileDetector
 import com.example.data.GraphicsSettings
 import com.example.data.LauncherRepository
@@ -113,6 +116,9 @@ class EmulationActivity : ComponentActivity() {
         const val EXTRA_PAD_OPACITY = "pad_opacity"
         const val EXTRA_PAD_SCALE = "pad_scale"
         const val EXTRA_HAPTIC = "haptic_feedback"
+        const val EXTRA_AUDIO_MODE = "audio_mode"
+        const val EXTRA_AUDIO_VOLUME = "audio_volume"
+        const val EXTRA_AUDIO_MUTED = "audio_muted"
         const val EXTRA_PREVIEW_MODE = "preview_mode"
     }
 
@@ -158,6 +164,14 @@ class EmulationActivity : ComponentActivity() {
         val padOpacity = intent.getFloatExtra(EXTRA_PAD_OPACITY, 0.72f)
         val padScale = intent.getFloatExtra(EXTRA_PAD_SCALE, 1.0f)
         val hapticEnabled = intent.getBooleanExtra(EXTRA_HAPTIC, true)
+        val initialAudioMode = GraphicsSettings.sanitizeAudioMode(intent.getStringExtra(EXTRA_AUDIO_MODE))
+        val initialAudioVolume = intent.getFloatExtra(EXTRA_AUDIO_VOLUME, 1.0f).coerceIn(0f, 1.5f)
+        val initialAudioMuted = intent.getBooleanExtra(EXTRA_AUDIO_MUTED, false)
+        val initialAudioSettings = GraphicsSettings(
+            audioMode = initialAudioMode,
+            audioVolume = initialAudioVolume,
+            audioMuted = initialAudioMuted
+        )
 
         repo = LauncherRepository(applicationContext)
         activeGameName = gameName
@@ -220,7 +234,12 @@ class EmulationActivity : ComponentActivity() {
                 LibretroNative.setCoreVar("ppsspp_frame_duplication", "disabled")
                 LibretroNative.setCoreVar("ppsspp_disable_range_culling", "disabled")
                 LibretroNative.setCoreVar("ppsspp_inflight_frames", "up to 1")
-                LibretroNative.setCoreVar("ppsspp_audio_latency", "low")
+                LibretroNative.setAudioConfig(
+                    mode = initialAudioSettings.audioModeInt(),
+                    volume = initialAudioVolume,
+                    muted = initialAudioMuted
+                )
+                LibretroNative.setCoreVar("ppsspp_audio_latency", initialAudioSettings.ppssppAudioLatencyValue())
                 LibretroNative.setCoreVar(
                     "ppsspp_rendering_mode",
                     if (renderingMode.contains("skip", ignoreCase = true)) "nonbuffered" else "buffered"
@@ -272,12 +291,38 @@ class EmulationActivity : ComponentActivity() {
             IndianaJonesPspTheme {
                 var showPad by remember { mutableStateOf(initialVirtualPad) }
                 var showMenu by remember { mutableStateOf(false) }
+                var audioMode by remember { mutableStateOf(initialAudioMode) }
+                var audioVolume by remember { mutableStateOf(initialAudioVolume) }
+                var audioMuted by remember { mutableStateOf(initialAudioMuted) }
                 var lastInputLabel by remember { mutableStateOf("Sentuh tombol, analog, atau tekan tombol gamepad") }
                 var saveSlots by remember { mutableStateOf(repo.listSaveSlots(gameName)) }
                 var selectedSlot by remember { mutableIntStateOf(repo.getActiveSaveSlot()) }
                 var autoSaveOnExit by remember { mutableStateOf(repo.getAutoSaveOnExit()) }
                 var autoLoadOnStart by remember { mutableStateOf(repo.getAutoLoadOnStart()) }
                 var memcardSummary by remember { mutableStateOf(buildMemcardSummary()) }
+
+                fun applyAndPersistAudio(newMode: String, newVol: Float, newMuted: Boolean) {
+                    val safeMode = GraphicsSettings.sanitizeAudioMode(newMode)
+                    val safeVol = newVol.coerceIn(0f, 1.5f)
+                    audioMode = safeMode
+                    audioVolume = safeVol
+                    audioMuted = newMuted
+                    val helper = GraphicsSettings(audioMode = safeMode, audioVolume = safeVol, audioMuted = newMuted)
+                    if (engineRunning) {
+                        LibretroNative.setAudioConfig(helper.audioModeInt(), safeVol, newMuted)
+                        LibretroNative.setCoreVar("ppsspp_audio_latency", helper.ppssppAudioLatencyValue())
+                    }
+                    lifecycleScope.launch {
+                        val current = repo.settingsFlow.first()
+                        repo.saveSettings(
+                            current.copy(
+                                audioMode = safeMode,
+                                audioVolume = safeVol,
+                                audioMuted = newMuted
+                            )
+                        )
+                    }
+                }
 
                 fun refreshSaveUi() {
                     saveSlots = repo.listSaveSlots(gameName)
@@ -516,6 +561,12 @@ class EmulationActivity : ComponentActivity() {
                             engineRunning = engineRunning,
                             showPad = showPad,
                             onShowPadChange = { showPad = it },
+                            audioMode = audioMode,
+                            onAudioModeChange = { applyAndPersistAudio(it, audioVolume, audioMuted) },
+                            audioVolume = audioVolume,
+                            onAudioVolumeChange = { applyAndPersistAudio(audioMode, it, audioMuted) },
+                            audioMuted = audioMuted,
+                            onAudioMutedChange = { applyAndPersistAudio(audioMode, audioVolume, it) },
                             saveSlots = saveSlots,
                             selectedSlot = selectedSlot,
                             onSelectSlot = { slot ->

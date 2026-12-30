@@ -42,12 +42,36 @@ data class GraphicsSettings(
     val showVirtualPad: Boolean = true,
     val padOpacity: Float = 0.72f,
     val padScale: Float = 1.0f,
-    val hapticFeedback: Boolean = true
+    val hapticFeedback: Boolean = true,
+    val audioMode: String = AUDIO_MODE_ULTRA_LOW, // Fokus nol delay (buffer sangat ketat)
+    val audioVolume: Float = 1.0f,                // 0.0..1.5 master gain
+    val audioMuted: Boolean = false
 ) {
+    fun audioModeInt(): Int = when (audioMode) {
+        AUDIO_MODE_BALANCED -> LibretroNative.AUDIO_MODE_BALANCED
+        AUDIO_MODE_SAFE -> LibretroNative.AUDIO_MODE_SAFE
+        else -> LibretroNative.AUDIO_MODE_ULTRA_LOW
+    }
+
+    fun ppssppAudioLatencyValue(): String = when (audioMode) {
+        AUDIO_MODE_BALANCED -> "medium"
+        AUDIO_MODE_SAFE -> "high"
+        else -> "low"
+    }
+
     companion object {
         const val NATIVE_SYSTEM_FPS = 30 // Verified native FPS for LEGO Indiana Jones 1 & 2 (PSP)
+        const val AUDIO_MODE_ULTRA_LOW = "ultra_low"
+        const val AUDIO_MODE_BALANCED = "balanced"
+        const val AUDIO_MODE_SAFE = "safe"
         const val DEFAULT_DRIVER_NAME = "System GPU (Default)"
         private const val LEGACY_MALI_DEFAULT = "System Mali-G57 (Default)"
+
+        fun sanitizeAudioMode(raw: String?): String = when (raw) {
+            AUDIO_MODE_BALANCED -> AUDIO_MODE_BALANCED
+            AUDIO_MODE_SAFE -> AUDIO_MODE_SAFE
+            else -> AUDIO_MODE_ULTRA_LOW
+        }
 
         fun isBuiltInDriverName(name: String): Boolean {
             return name == DEFAULT_DRIVER_NAME ||
@@ -162,6 +186,9 @@ class LauncherRepository(private val context: Context) {
         val PAD_OPACITY = floatPreferencesKey("pad_opacity")
         val PAD_SCALE = floatPreferencesKey("pad_scale")
         val HAPTIC = booleanPreferencesKey("haptic_feedback")
+        val AUDIO_MODE = stringPreferencesKey("audio_mode")
+        val AUDIO_VOLUME = floatPreferencesKey("audio_volume")
+        val AUDIO_MUTED = booleanPreferencesKey("audio_muted")
         val FPS_30_MIGRATED = booleanPreferencesKey("fps_30_native_v1")
         fun lastPlayedKey(name: String) = longPreferencesKey("last_played_${name.hashCode()}")
     }
@@ -199,7 +226,10 @@ class LauncherRepository(private val context: Context) {
             showVirtualPad = prefs[Keys.VIRTUAL_PAD] ?: true,
             padOpacity = prefs[Keys.PAD_OPACITY] ?: 0.72f,
             padScale = prefs[Keys.PAD_SCALE] ?: 1.0f,
-            hapticFeedback = prefs[Keys.HAPTIC] ?: true
+            hapticFeedback = prefs[Keys.HAPTIC] ?: true,
+            audioMode = GraphicsSettings.sanitizeAudioMode(prefs[Keys.AUDIO_MODE]),
+            audioVolume = (prefs[Keys.AUDIO_VOLUME] ?: 1.0f).coerceIn(0f, 1.5f),
+            audioMuted = prefs[Keys.AUDIO_MUTED] ?: false
         )
     }
 
@@ -226,6 +256,9 @@ class LauncherRepository(private val context: Context) {
             p[Keys.PAD_OPACITY] = s.padOpacity
             p[Keys.PAD_SCALE] = s.padScale
             p[Keys.HAPTIC] = s.hapticFeedback
+            p[Keys.AUDIO_MODE] = GraphicsSettings.sanitizeAudioMode(s.audioMode)
+            p[Keys.AUDIO_VOLUME] = s.audioVolume.coerceIn(0f, 1.5f)
+            p[Keys.AUDIO_MUTED] = s.audioMuted
         }
     }
 

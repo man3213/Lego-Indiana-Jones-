@@ -48,8 +48,13 @@ object LibretroNative {
 
     external fun setMaxFboSize(width: Int, height: Int)
     external fun updateDisplayOptions(aspectMode: Int, linearFilter: Boolean)
+    const val AUDIO_MODE_ULTRA_LOW = 0
+    const val AUDIO_MODE_BALANCED = 1
+    const val AUDIO_MODE_SAFE = 2
+
     external fun setAutoFrameskipConfig(maxFrameskip: Int, autoEnabled: Boolean)
     external fun setTargetFps(fps: Int)
+    external fun setAudioConfig(mode: Int, volume: Float, muted: Boolean)
     external fun setCoreVar(key: String, value: String)
     external fun getLastError(): String
     external fun onSurfaceCreated(): Boolean

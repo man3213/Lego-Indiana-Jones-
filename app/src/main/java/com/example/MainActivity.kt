@@ -398,6 +398,9 @@ private fun LauncherScreen(
                                             putExtra(EmulationActivity.EXTRA_PAD_OPACITY, settings.padOpacity)
                                             putExtra(EmulationActivity.EXTRA_PAD_SCALE, settings.padScale)
                                             putExtra(EmulationActivity.EXTRA_HAPTIC, settings.hapticFeedback)
+                                            putExtra(EmulationActivity.EXTRA_AUDIO_MODE, settings.audioMode)
+                                            putExtra(EmulationActivity.EXTRA_AUDIO_VOLUME, settings.audioVolume)
+                                            putExtra(EmulationActivity.EXTRA_AUDIO_MUTED, settings.audioMuted)
                                         }
                                         ctx.startActivity(intent)
                                     },

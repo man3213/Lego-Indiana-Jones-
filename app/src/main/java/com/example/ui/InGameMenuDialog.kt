@@ -36,6 +36,8 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -55,6 +57,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.example.R
+import com.example.data.GraphicsSettings
 import com.example.data.SaveSlotInfo
 import com.example.ui.theme.JungleEmerald
 import com.example.ui.theme.ParchmentMuted
@@ -80,6 +83,12 @@ fun InGameMenuDialog(
     engineRunning: Boolean,
     showPad: Boolean,
     onShowPadChange: (Boolean) -> Unit,
+    audioMode: String = GraphicsSettings.AUDIO_MODE_ULTRA_LOW,
+    onAudioModeChange: (String) -> Unit = {},
+    audioVolume: Float = 1.0f,
+    onAudioVolumeChange: (Float) -> Unit = {},
+    audioMuted: Boolean = false,
+    onAudioMutedChange: (Boolean) -> Unit = {},
     saveSlots: List<SaveSlotInfo>,
     selectedSlot: Int,
     onSelectSlot: (Int) -> Unit,
@@ -135,7 +144,11 @@ fun InGameMenuDialog(
                         ) {
                             StatusPill(label = "30 FPS • 1.00×", color = JungleEmerald)
                             Text(
-                                text = "Asli game PSP • Audio Low-Delay",
+                                text = when (audioMode) {
+                                    GraphicsSettings.AUDIO_MODE_BALANCED -> "Audio Seimbang"
+                                    GraphicsSettings.AUDIO_MODE_SAFE -> "Audio Anti-Gremesek"
+                                    else -> "Audio Nol Delay"
+                                },
                                 style = MaterialTheme.typography.labelSmall,
                                 color = ParchmentSecondary,
                                 maxLines = 1,
@@ -398,6 +411,91 @@ fun InGameMenuDialog(
                             )
                         }
                     }
+
+                    HorizontalDivider(color = TempleGoldBorder.copy(alpha = 0.2f))
+
+                    Text(
+                        text = "AUDIO & SINKRONISASI",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = TempleGoldBright
+                    )
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        listOf(
+                            GraphicsSettings.AUDIO_MODE_ULTRA_LOW to "Nol Delay",
+                            GraphicsSettings.AUDIO_MODE_BALANCED to "Seimbang",
+                            GraphicsSettings.AUDIO_MODE_SAFE to "Anti-Gremesek"
+                        ).forEach { (mode, label) ->
+                            val selected = audioMode == mode
+                            FilterChip(
+                                selected = selected,
+                                onClick = { onAudioModeChange(mode) },
+                                label = { Text(label) },
+                                shape = TemplePillShape,
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = TempleGoldContainer,
+                                    selectedLabelColor = TempleGoldBright,
+                                    containerColor = TempleObsidian.copy(alpha = 0.65f),
+                                    labelColor = ParchmentSecondary
+                                ),
+                                border = FilterChipDefaults.filterChipBorder(
+                                    enabled = true,
+                                    selected = selected,
+                                    borderColor = TempleGoldBorder.copy(alpha = 0.25f),
+                                    selectedBorderColor = TempleGold
+                                ),
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("ingame_audio_mode_$mode")
+                            )
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Checkbox(
+                                checked = audioMuted,
+                                onCheckedChange = onAudioMutedChange,
+                                colors = CheckboxDefaults.colors(checkedColor = TempleGold, checkmarkColor = TempleOnAccent),
+                                modifier = Modifier.testTag("ingame_audio_mute")
+                            )
+                            Text(
+                                text = "Bisukan Suara (Mute)",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = ParchmentPrimary
+                            )
+                        }
+                        Text(
+                            text = if (audioMuted) "0%" else "${(audioVolume * 100).toInt()}%",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = TempleGoldBright,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+
+                    Slider(
+                        value = audioVolume,
+                        onValueChange = onAudioVolumeChange,
+                        valueRange = 0.0f..1.5f,
+                        enabled = !audioMuted,
+                        colors = SliderDefaults.colors(
+                            thumbColor = TempleGold,
+                            activeTrackColor = TempleGold,
+                            inactiveTrackColor = TempleGoldBorder.copy(alpha = 0.25f)
+                        ),
+                        modifier = Modifier.testTag("ingame_audio_volume_slider")
+                    )
 
                     HorizontalDivider(color = TempleGoldBorder.copy(alpha = 0.2f))
 

@@ -1,4 +1,4 @@
-name: Build Lego Star Wars III APK
+name: Build Lego Indiana Jones APK
 
 on:
   push:
@@ -171,14 +171,14 @@ jobs:
           OUT_DIR="app/build/outputs/apk/renamed"
           mkdir -p "$OUT_DIR"
           for f in app/build/outputs/apk/debug/*arm64-v8a*.apk; do
-            [ -f "$f" ] && cp "$f" "$OUT_DIR/Lego Star Wars III (arm64-v8a).apk"
+            [ -f "$f" ] && cp "$f" "$OUT_DIR/Lego Indiana Jones (arm64-v8a).apk"
           done
           for f in app/build/outputs/apk/debug/*armeabi-v7a*.apk; do
-            [ -f "$f" ] && cp "$f" "$OUT_DIR/Lego Star Wars III (armeabi-v7a).apk"
+            [ -f "$f" ] && cp "$f" "$OUT_DIR/Lego Indiana Jones (armeabi-v7a).apk"
           done
           for f in app/build/outputs/apk/debug/*universal*.apk app/build/outputs/apk/debug/app-debug.apk; do
             if [ -f "$f" ]; then
-              cp "$f" "$OUT_DIR/Lego Star Wars III.apk"
+              cp "$f" "$OUT_DIR/Lego Indiana Jones.apk"
               break
             fi
           done
@@ -188,22 +188,22 @@ jobs:
         uses: actions/upload-artifact@v4
         if: hashFiles('app/build/outputs/apk/renamed/*arm64-v8a*.apk') != ''
         with:
-          name: Lego Star Wars III (arm64-v8a)
-          path: app/build/outputs/apk/renamed/Lego Star Wars III (arm64-v8a).apk
+          name: Lego Indiana Jones (arm64-v8a)
+          path: app/build/outputs/apk/renamed/Lego Indiana Jones (arm64-v8a).apk
           retention-days: 30
 
       - name: Upload ARMv7 APK (HP Lama / 32-bit)
         uses: actions/upload-artifact@v4
         if: hashFiles('app/build/outputs/apk/renamed/*armeabi-v7a*.apk') != ''
         with:
-          name: Lego Star Wars III (armeabi-v7a)
-          path: app/build/outputs/apk/renamed/Lego Star Wars III (armeabi-v7a).apk
+          name: Lego Indiana Jones (armeabi-v7a)
+          path: app/build/outputs/apk/renamed/Lego Indiana Jones (armeabi-v7a).apk
           retention-days: 30
 
       - name: Upload Universal APK (Fallback Semua HP)
         uses: actions/upload-artifact@v4
-        if: hashFiles('app/build/outputs/apk/renamed/Lego Star Wars III.apk') != ''
+        if: hashFiles('app/build/outputs/apk/renamed/Lego Indiana Jones.apk') != ''
         with:
-          name: Lego Star Wars III (Universal)
-          path: app/build/outputs/apk/renamed/Lego Star Wars III.apk
+          name: Lego Indiana Jones (Universal)
+          path: app/build/outputs/apk/renamed/Lego Indiana Jones.apk
           retention-days: 30

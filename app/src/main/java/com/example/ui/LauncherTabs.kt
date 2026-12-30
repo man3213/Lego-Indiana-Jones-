@@ -48,6 +48,8 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -311,7 +313,7 @@ fun GamesTab(
                             modifier = Modifier.size(18.dp)
                         )
                         Text(
-                            text = "Audio Anti-Gremesek • 30 FPS Asli • Lock 1.00×",
+                            text = "Audio Nol Delay • 30 FPS Asli • Lock 1.00×",
                             style = MaterialTheme.typography.bodySmall,
                             color = ParchmentSecondary,
                             fontWeight = FontWeight.SemiBold,
@@ -902,6 +904,71 @@ fun GraphicsTab(
                     StatusPill(label = "ANTI-2× SPEED", color = TempleGold)
                     StatusPill(label = "ANTI-GREMESEK", color = StatusInfo)
                 }
+            }
+        }
+
+        item {
+            SettingSectionCard(
+                title = "Audio & Sinkronisasi (Nol Delay)",
+                subtitle = "Default memakai mode Nol Delay (AAudio Exclusive 2× burst + limiter halus). Naikkan ke Seimbang/Anti-Gremesek bila memakai headset Bluetooth.",
+                accentColor = TempleGold
+            ) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    listOf(
+                        GraphicsSettings.AUDIO_MODE_ULTRA_LOW to "Nol Delay (Default)",
+                        GraphicsSettings.AUDIO_MODE_BALANCED to "Seimbang",
+                        GraphicsSettings.AUDIO_MODE_SAFE to "Anti-Gremesek"
+                    ).forEach { (mode, label) ->
+                        FilterChip(
+                            selected = settings.audioMode == mode,
+                            onClick = { onSave(settings.copy(audioMode = mode)) },
+                            label = { Text(label) },
+                            shape = TemplePillShape,
+                            colors = chipColors,
+                            modifier = Modifier.testTag("audio_mode_chip_$mode")
+                        )
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+                SettingSwitchRow(
+                    title = "Bisukan Suara (Mute)",
+                    subtitle = if (settings.audioMuted) "Audio sedang dibisukan tanpa memutus clock 1.00×" else "Audio aktif normal",
+                    checked = settings.audioMuted,
+                    onCheckedChange = { onSave(settings.copy(audioMuted = it)) }
+                )
+                Spacer(Modifier.height(6.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Volume Master",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = ParchmentSecondary
+                    )
+                    Text(
+                        text = if (settings.audioMuted) "0%" else "${(settings.audioVolume * 100).toInt()}%",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = TempleGoldBright,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+                Slider(
+                    value = settings.audioVolume,
+                    onValueChange = { onSave(settings.copy(audioVolume = it)) },
+                    valueRange = 0.0f..1.5f,
+                    enabled = !settings.audioMuted,
+                    colors = SliderDefaults.colors(
+                        thumbColor = TempleGold,
+                        activeTrackColor = TempleGold,
+                        inactiveTrackColor = TempleOutline
+                    ),
+                    modifier = Modifier.testTag("audio_volume_slider")
+                )
             }
         }
 
