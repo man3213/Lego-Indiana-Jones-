@@ -1,0 +1,34 @@
+<resources>
+    <string name="app_name">Lego Indiana Jones</string>
+    <string name="app_subtitle">The Original Adventures &amp; 2 • ARM64 PSP</string>
+    <string name="tab_games">Ekspedisi</string>
+    <string name="tab_graphics">Grafik</string>
+    <string name="tab_drivers">Driver</string>
+    <string name="tab_gamepad">Gamepad</string>
+    <string name="action_add_game">Pilih ISO / CSO Indiana Jones</string>
+    <string name="action_play">MULAI</string>
+    <string name="action_cancel">Batal</string>
+    <string name="action_delete">Hapus</string>
+    <string name="action_resume">Lanjut Main</string>
+    <string name="action_exit_launcher">Keluar ke Kamp</string>
+    <string name="action_save_state">Simpan</string>
+    <string name="action_load_state">Muat</string>
+    <string name="action_save_and_exit">Simpan &amp; Keluar</string>
+    <string name="action_reset_game">Reset Level</string>
+    <string name="save_section_title">Artefak Save &amp; Slot</string>
+    <string name="save_settings_title">Pengaturan Save Game</string>
+    <string name="save_auto_exit_label">Auto-Save saat keluar / pindah aplikasi</string>
+    <string name="save_auto_load_label">Muat progres terakhir saat masuk game</string>
+    <string name="save_memcard_hint">Save bawaan game (Memory Card PSP) tersimpan otomatis di folder PSP/SAVEDATA.</string>
+    <string name="save_slot_empty">Kosong — belum ada progres tersimpan</string>
+    <string name="cd_delete_slot">Hapus slot save</string>
+    <string name="action_import_driver">Import Custom Driver (.zip / .adpkg)</string>
+    <string name="empty_games_title">File Indiana Jones Belum Dimuat</string>
+    <string name="empty_games_desc">Kamp ekspedisi ini khusus untuk LEGO Indiana Jones 1 (ULUS-10365 / ULES-01086) dan LEGO Indiana Jones 2 (ULUS-10487 / ULES-01370). Game lain otomatis diblokir.</string>
+    <string name="engine_missing_title">Core PPSSPP Belum Terpasang di Build Ini</string>
+    <string name="engine_missing_desc">Push proyek ini ke GitHub agar GitHub Actions otomatis mengunduh libppsspp_libretro.so (arm64-v8a), aset PPSSPP.zip, dan merakit libretrobridge.so menjadi APK siap main.</string>
+    <string name="cd_app_logo">Logo Lego Indiana Jones</string>
+    <string name="cd_game_cover">Cover game LEGO Indiana Jones</string>
+    <string name="cd_background">Latar petualangan kuil Lego Indiana Jones</string>
+    <string name="cd_menu">Menu emulasi</string>
+</resources>

@@ -1,0 +1,8 @@
+{
+  "name": "Lego Indiana Jones",
+  "description": "ARM64 PSP launcher untuk LEGO Indiana Jones 1 & 2",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="ic_launcher_background">#64211B</color>
+    <color name="temple_bg_deep">#120C08</color>
+    <color name="temple_surface">#241911</color>
+    <color name="temple_gold">#F5B82E</color>
+    <color name="temple_jungle">#34D399</color>
+    <color name="black">#FF000000</color>
+    <color name="white">#FFFFFFFF</color>
+</resources>
