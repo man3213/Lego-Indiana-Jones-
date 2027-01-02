@@ -63,7 +63,7 @@ data class DeviceHardwareProfile(
                 disableSlowEffects = true,
                 lazyTextureCaching = true,
                 softwareSkinning = true,
-                cacheIsoInRam = totalRamGb >= 5.5f,
+                cacheIsoInRam = false,
                 showFps = false
             )
             DeviceTier.HIGH -> current.copy(
@@ -78,7 +78,7 @@ data class DeviceHardwareProfile(
                 disableSlowEffects = false,
                 lazyTextureCaching = true,
                 softwareSkinning = true,
-                cacheIsoInRam = true,
+                cacheIsoInRam = false,
                 showFps = false
             )
         }
@@ -98,6 +98,7 @@ object DeviceProfileDetector {
         val cfgGlesMajor = if (reqGles >= 0x00030000) 3 else 2
         val cfgGlesStr = am?.deviceConfigurationInfo?.glEsVersion ?: "$cfgGlesMajor.0"
         val gpuInfo = GpuInfoDetector.detect(
+            context = context,
             fallbackGlesMajor = cfgGlesMajor,
             fallbackGlesVersion = cfgGlesStr
         )
@@ -146,7 +147,7 @@ object DeviceProfileDetector {
         val summary = when (tier) {
             DeviceTier.LOW -> "Mode ringan (${gpuInfo.renderer}): 1x PSP, Auto Frameskip, Skip Effects, Lazy Textures & FBO hemat RAM."
             DeviceTier.BALANCED -> "Mode cepat (${gpuInfo.renderer}): Auto Frameskip, Lazy Textures, Skip Slow Effects & ISO Fast Read."
-            DeviceTier.HIGH -> "Mode performa tinggi (${gpuInfo.renderer}): 2x–3x HD, Cache ISO di RAM, tekstur halus & framebuffer penuh."
+            DeviceTier.HIGH -> "Mode performa tinggi (${gpuInfo.renderer}): 2x–3x HD, Streaming ISO Cepat, tekstur halus & framebuffer penuh."
         }
 
         return DeviceHardwareProfile(

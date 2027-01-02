@@ -16,6 +16,8 @@ import com.example.data.ImportedGame
 import com.example.data.LauncherRepository
 import com.example.data.SavedataEntry
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -75,22 +77,36 @@ class LauncherViewModel(private val repo: LauncherRepository) : ViewModel() {
 
     fun refreshAll() {
         viewModelScope.launch {
-            withContext(Dispatchers.IO) { repo.ensurePpssppSystemAssets() }
-            val games = withContext(Dispatchers.IO) { repo.listImportedGames() }
-            val savedata = withContext(Dispatchers.IO) { repo.listSavedata() }
-            val drivers = withContext(Dispatchers.IO) { repo.listDrivers() }
-            val engine = withContext(Dispatchers.IO) { repo.inspectEngineStatus() }
-            val savesKb = withContext(Dispatchers.IO) { repo.getSavesUsageBytes() / 1024L }
-            val profile = withContext(Dispatchers.IO) { repo.detectDeviceProfile() }
-            _uiState.update {
-                it.copy(
-                    games = games,
-                    savedataList = savedata,
-                    drivers = drivers,
-                    engineStatus = engine,
-                    savesUsageKb = savesKb,
-                    deviceProfile = profile
-                )
+            coroutineScope {
+                val assetsJob = async(Dispatchers.IO) { repo.ensurePpssppSystemAssets() }
+                val gamesJob = async(Dispatchers.IO) { repo.listImportedGames() }
+                val savedataJob = async(Dispatchers.IO) { repo.listSavedata() }
+                val driversJob = async(Dispatchers.IO) { repo.listDrivers() }
+                val savesKbJob = async(Dispatchers.IO) { repo.getSavesUsageBytes() / 1024L }
+                val profileJob = async(Dispatchers.IO) { repo.detectDeviceProfile() }
+
+                // Progressive emit: show cached game library immediately without waiting for heavy scans
+                val games = gamesJob.await()
+                _uiState.update { it.copy(games = games) }
+
+                assetsJob.await()
+                val engineJob = async(Dispatchers.IO) { repo.inspectEngineStatus() }
+
+                val savedata = savedataJob.await()
+                val drivers = driversJob.await()
+                val savesKb = savesKbJob.await()
+                val profile = profileJob.await()
+                val engine = engineJob.await()
+
+                _uiState.update {
+                    it.copy(
+                        savedataList = savedata,
+                        drivers = drivers,
+                        engineStatus = engine,
+                        savesUsageKb = savesKb,
+                        deviceProfile = profile
+                    )
+                }
             }
         }
     }
@@ -126,7 +142,6 @@ class LauncherViewModel(private val repo: LauncherRepository) : ViewModel() {
 
     fun applyGraphicsPreset(preset: String) {
         val current = settings.value
-        val ramGb = _uiState.value.deviceProfile.totalRamGb
         val updated = when (preset) {
             "battery" -> current.copy(
                 resolution = "480x272",
@@ -155,7 +170,7 @@ class LauncherViewModel(private val repo: LauncherRepository) : ViewModel() {
                 disableSlowEffects = false,
                 lazyTextureCaching = true,
                 softwareSkinning = true,
-                cacheIsoInRam = ramGb >= 5.0f,
+                cacheIsoInRam = false,
                 showFps = false
             )
             else -> current.copy( // balanced (Advan X1 / Helio G100 / Mali-G57 optimal)
@@ -170,7 +185,7 @@ class LauncherViewModel(private val repo: LauncherRepository) : ViewModel() {
                 disableSlowEffects = true,
                 lazyTextureCaching = true,
                 softwareSkinning = true,
-                cacheIsoInRam = ramGb >= 5.5f,
+                cacheIsoInRam = false,
                 showFps = false
             )
         }

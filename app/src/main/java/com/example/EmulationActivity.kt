@@ -17,9 +17,13 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -38,6 +42,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Menu
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -51,11 +56,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -63,17 +70,23 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import com.example.data.AudioOutputRoute
+import com.example.data.AudioRouteMonitor
+import com.example.data.DeviceHardwareProfile
 import com.example.data.DeviceProfileDetector
 import com.example.data.GraphicsSettings
 import com.example.data.LauncherRepository
 import com.example.data.LegoIndianaJonesCheck
-import com.example.data.LegoIndianaJonesValidator
 import com.example.data.SaveDataManager
+import com.example.data.SaveSlotInfo
 import com.example.nativebridge.LibretroNative
 import com.example.ui.InGameMenuDialog
 import com.example.ui.StatusPill
+import com.example.ui.TemplePillShape
 import com.example.ui.TempleShape
 import com.example.ui.VirtualPadOverlay
 import com.example.ui.theme.IndianaJonesPspTheme
@@ -84,6 +97,7 @@ import com.example.ui.theme.StatusSuccess
 import com.example.ui.theme.StatusWarning
 import com.example.ui.theme.TempleGold
 import com.example.ui.theme.TempleGoldBorder
+import com.example.ui.theme.TempleGoldBright
 import com.example.ui.theme.TempleObsidian
 import java.io.File
 import javax.microedition.khronos.egl.EGLConfig
@@ -123,8 +137,10 @@ class EmulationActivity : ComponentActivity() {
     }
 
     private var glView: GLSurfaceView? = null
-    private var engineRunning = false
+    @Volatile private var engineRunning = false
     private lateinit var repo: LauncherRepository
+    private var audioRouteMonitor: AudioRouteMonitor? = null
+    @Volatile private var latestAudioRoute: AudioOutputRoute = AudioOutputRoute.SPEAKER
     private var activeGameName: String = "game.iso"
     private var activeTargetFps: Int = GraphicsSettings.NATIVE_SYSTEM_FPS
     @Volatile private var coreReadyForSaves = false
@@ -133,6 +149,7 @@ class EmulationActivity : ComponentActivity() {
     @Volatile private var savedThisPause = false
     private var onMenuToggleRequested: (() -> Unit)? = null
     private var onInputPreviewUpdate: ((String) -> Unit)? = null
+    private var onAudioRouteUiUpdate: ((AudioOutputRoute) -> Unit)? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
@@ -175,117 +192,23 @@ class EmulationActivity : ComponentActivity() {
 
         repo = LauncherRepository(applicationContext)
         activeGameName = gameName
-        val deviceProfile = DeviceProfileDetector.detect(applicationContext)
-        val deviceTier = intent.getStringExtra(EXTRA_DEVICE_TIER) ?: deviceProfile.tier.name
         val coreFile = File(applicationInfo.nativeLibraryDir, "libppsspp_libretro.so")
-        // Ensure PSP native Memory Card folder always exists before core boots
-        SaveDataManager.getPspSavedataDir(repo.getSavesDir())
+        val initialDeviceTierExtra = intent.getStringExtra(EXTRA_DEVICE_TIER)
 
-        if (!previewMode && gamePath.isNotBlank() && File(gamePath).exists()) {
-            val check = LegoIndianaJonesValidator.validateFile(File(gamePath), gameName)
-            if (check !is LegoIndianaJonesCheck.Valid) {
-                val msg = (check as? LegoIndianaJonesCheck.Rejected)?.reason
-                    ?: "Diblokir: Kamp ini khusus LEGO Indiana Jones 1 & 2 (ULUS-10365 / ULES-01086 / ULUS-10487 / ULES-01370)."
-                Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
-                finish()
-                return
+        audioRouteMonitor = AudioRouteMonitor(applicationContext) { route ->
+            latestAudioRoute = route
+            if (engineRunning) {
+                LibretroNative.setAudioRoute(route.nativeCode)
             }
+            onAudioRouteUiUpdate?.invoke(route)
         }
+        latestAudioRoute = audioRouteMonitor?.currentRoute() ?: AudioOutputRoute.SPEAKER
 
-        val canRunNative = !previewMode &&
+        val canAttemptNative = !previewMode &&
             LibretroNative.isBridgeAvailable &&
             coreFile.exists() &&
             gamePath.isNotBlank() &&
             File(gamePath).exists()
-
-        if (canRunNative) {
-            try {
-                engineRunning = true
-                // Size FBO tightly to selected internal resolution to prevent Mali TBDR bandwidth stalls
-                val (resW, resH) = parseResolution(resolution)
-                val fboW = resW.coerceAtMost(deviceProfile.recommendedFboWidth)
-                val fboH = resH.coerceAtMost(deviceProfile.recommendedFboHeight)
-                LibretroNative.setMaxFboSize(fboW, fboH)
-                LibretroNative.configure(
-                    corePath = coreFile.absolutePath,
-                    gamePath = gamePath,
-                    systemDir = repo.getSystemDir().absolutePath,
-                    saveDir = repo.getSavesDir().absolutePath,
-                    aspectMode = aspectMode,
-                    linearFilter = linearFilter
-                )
-                val isAutoFs = frameskip == "auto"
-                val parsedBaseFs = if (isAutoFs) 0 else (frameskip.toIntOrNull() ?: 0).coerceIn(0, 4)
-                val gameSizeBytes = File(gamePath).length()
-                val safeCacheIso = cacheIsoInRam &&
-                    deviceProfile.totalRamGb >= 5.0f &&
-                    gameSizeBytes in 1L..(1400L * 1024L * 1024L)
-
-                // Lock system game FPS to LEGO Indiana Jones 1 & 2 PSP native 30 FPS (29.970 Hz)
-                LibretroNative.setTargetFps(targetFps)
-                LibretroNative.setAutoFrameskipConfig(parsedBaseFs, isAutoFs)
-                LibretroNative.setCoreVar("ppsspp_cpu_core", "jit")
-                LibretroNative.setCoreVar("ppsspp_locked_cpu_speed", "off")
-                LibretroNative.setCoreVar("ppsspp_software_rendering", "disabled")
-                LibretroNative.setCoreVar("ppsspp_hardware_tessellation", "disabled")
-                LibretroNative.setCoreVar("ppsspp_texture_deposterize", "disabled")
-                LibretroNative.setCoreVar("ppsspp_force_lag_sync", "disabled")
-                LibretroNative.setCoreVar("ppsspp_force_max_fps", "disabled")
-                LibretroNative.setCoreVar("ppsspp_frame_duplication", "disabled")
-                LibretroNative.setCoreVar("ppsspp_disable_range_culling", "disabled")
-                LibretroNative.setCoreVar("ppsspp_inflight_frames", "up to 1")
-                LibretroNative.setAudioConfig(
-                    mode = initialAudioSettings.audioModeInt(),
-                    volume = initialAudioVolume,
-                    muted = initialAudioMuted
-                )
-                LibretroNative.setCoreVar("ppsspp_audio_latency", initialAudioSettings.ppssppAudioLatencyValue())
-                LibretroNative.setCoreVar(
-                    "ppsspp_rendering_mode",
-                    if (renderingMode.contains("skip", ignoreCase = true)) "nonbuffered" else "buffered"
-                )
-                LibretroNative.setCoreVar("ppsspp_internal_resolution", resolution)
-                LibretroNative.setCoreVar("ppsspp_frameskiptype", "number of frames")
-                LibretroNative.setCoreVar("ppsspp_frameskip", if (parsedBaseFs == 0) "off" else parsedBaseFs.toString())
-                LibretroNative.setCoreVar("ppsspp_auto_frameskip", if (isAutoFs) "enabled" else "disabled")
-                LibretroNative.setCoreVar("ppsspp_io_timing_method", "fast")
-                LibretroNative.setCoreVar("ppsspp_separate_io_thread", "enabled")
-                LibretroNative.setCoreVar("ppsspp_cache_iso", if (safeCacheIso) "enabled" else "disabled")
-                LibretroNative.setCoreVar("ppsspp_lazy_texture_caching", if (lazyTexCache) "enabled" else "disabled")
-                // Disabling retain_changed_textures avoids heavy Mali memory churn & micro-stutters
-                LibretroNative.setCoreVar("ppsspp_retain_changed_textures", "disabled")
-                // Skipping GPU readbacks prevents synchronous glReadPixels stalls on mobile TBDR GPUs
-                LibretroNative.setCoreVar("ppsspp_skip_gpu_readbacks", "skip")
-                LibretroNative.setCoreVar("ppsspp_disable_slow_framebuffer_effects", if (disableSlowEffects) "enabled" else "disabled")
-                LibretroNative.setCoreVar(
-                    "ppsspp_lower_resolution_for_effects",
-                    when {
-                        disableSlowEffects -> "aggressive"
-                        deviceTier == "BALANCED" -> "balanced"
-                        else -> "off"
-                    }
-                )
-                LibretroNative.setCoreVar("ppsspp_block_transfer_gpu", "enabled")
-                LibretroNative.setCoreVar("ppsspp_unsafe_func_replacements", "enabled")
-                LibretroNative.setCoreVar("ppsspp_software_skinning", if (swSkinning) "enabled" else "disabled")
-                LibretroNative.setCoreVar("ppsspp_gpu_hardware_transform", if (hwTransform) "enabled" else "disabled")
-                LibretroNative.setCoreVar("ppsspp_vertex_cache", if (vertexCache) "enabled" else "disabled")
-                LibretroNative.setCoreVar("ppsspp_fast_memory", if (fastMemory) "enabled" else "disabled")
-                LibretroNative.setCoreVar("ppsspp_ignore_bad_memory_access", "enabled")
-                LibretroNative.setCoreVar("ppsspp_spline_quality", if (deviceTier == "HIGH") "medium" else "low")
-                LibretroNative.setCoreVar("ppsspp_texture_filtering", if (linearFilter) "auto" else "nearest")
-                LibretroNative.setCoreVar("ppsspp_texture_scaling_level", "off")
-                LibretroNative.setCoreVar("ppsspp_texture_anisotropic_filtering", if (deviceTier == "HIGH") "4x" else "off")
-                LibretroNative.setCoreVar("ppsspp_button_preference", "cross")
-            } catch (t: Throwable) {
-                engineRunning = false
-                Toast.makeText(
-                    this,
-                    "Gagal menyiapkan engine native: ${t.localizedMessage ?: "error"}",
-                    Toast.LENGTH_LONG
-                ).show()
-            }
-        }
 
         setContent {
             IndianaJonesPspTheme {
@@ -294,12 +217,160 @@ class EmulationActivity : ComponentActivity() {
                 var audioMode by remember { mutableStateOf(initialAudioMode) }
                 var audioVolume by remember { mutableStateOf(initialAudioVolume) }
                 var audioMuted by remember { mutableStateOf(initialAudioMuted) }
+                var activeAudioRoute by remember { mutableStateOf(latestAudioRoute) }
                 var lastInputLabel by remember { mutableStateOf("Sentuh tombol, analog, atau tekan tombol gamepad") }
-                var saveSlots by remember { mutableStateOf(repo.listSaveSlots(gameName)) }
+                var saveSlots by remember { mutableStateOf<List<SaveSlotInfo>>(emptyList()) }
                 var selectedSlot by remember { mutableIntStateOf(repo.getActiveSaveSlot()) }
                 var autoSaveOnExit by remember { mutableStateOf(repo.getAutoSaveOnExit()) }
                 var autoLoadOnStart by remember { mutableStateOf(repo.getAutoLoadOnStart()) }
-                var memcardSummary by remember { mutableStateOf(buildMemcardSummary()) }
+                var memcardSummary by remember { mutableStateOf("Memory Card PSP: Memuat...") }
+
+                // Async startup & Golden Temple loading state
+                var isPreparingEngine by remember { mutableStateOf(canAttemptNative) }
+                var loadingOverlayVisible by remember { mutableStateOf(canAttemptNative) }
+                var loadingStageRes by remember { mutableIntStateOf(R.string.loading_stage_validate) }
+                var readyToMountGl by remember { mutableStateOf(false) }
+                var resolvedGlesMajor by remember { mutableIntStateOf(3) }
+                var resolvedDeviceTier by remember { mutableStateOf(initialDeviceTierExtra ?: "BALANCED") }
+                var hasAutoLoadTarget by remember { mutableStateOf(false) }
+
+                onAudioRouteUiUpdate = { route -> activeAudioRoute = route }
+
+                androidx.compose.runtime.LaunchedEffect(Unit) {
+                    val loadedSlots = withContext(Dispatchers.IO) { repo.listSaveSlots(gameName) }
+                    val loadedMemcard = withContext(Dispatchers.IO) { buildMemcardSummary() }
+                    saveSlots = loadedSlots
+                    memcardSummary = loadedMemcard
+
+                    if (!canAttemptNative) {
+                        isPreparingEngine = false
+                        loadingOverlayVisible = false
+                        return@LaunchedEffect
+                    }
+
+                    val autoLoadEnabled = withContext(Dispatchers.IO) { repo.getAutoLoadOnStart() }
+                    hasAutoLoadTarget = autoLoadEnabled && loadedSlots.any { it.exists }
+
+                    val prepResult = withContext(Dispatchers.IO) {
+                        SaveDataManager.getPspSavedataDir(repo.getSavesDir())
+                        val gameFile = File(gamePath)
+                        val check = repo.validateGameFileCached(gameFile, gameName)
+                        if (check !is LegoIndianaJonesCheck.Valid) {
+                            val msg = (check as? LegoIndianaJonesCheck.Rejected)?.reason
+                                ?: "Diblokir: Kamp ini khusus LEGO Indiana Jones 1 & 2 (ULUS-10365 / ULES-01086 / ULUS-10487 / ULES-01370)."
+                            return@withContext Result.failure<DeviceHardwareProfile>(IllegalArgumentException(msg))
+                        }
+                        val profile = DeviceProfileDetector.detect(applicationContext)
+                        Result.success(profile)
+                    }
+
+                    val deviceProfile = prepResult.getOrElse { err ->
+                        isPreparingEngine = false
+                        loadingOverlayVisible = false
+                        Toast.makeText(
+                            this@EmulationActivity,
+                            err.localizedMessage ?: "File game tidak valid.",
+                            Toast.LENGTH_LONG
+                        ).show()
+                        finish()
+                        return@LaunchedEffect
+                    }
+
+                    val deviceTier = initialDeviceTierExtra ?: deviceProfile.tier.name
+                    resolvedGlesMajor = deviceProfile.glesMajor
+                    resolvedDeviceTier = deviceTier
+                    loadingStageRes = R.string.loading_stage_engine
+
+                    try {
+                        engineRunning = true
+                        val (resW, resH) = parseResolution(resolution)
+                        val fboW = resW.coerceAtMost(deviceProfile.recommendedFboWidth)
+                        val fboH = resH.coerceAtMost(deviceProfile.recommendedFboHeight)
+                        LibretroNative.setMaxFboSize(fboW, fboH)
+                        LibretroNative.configure(
+                            corePath = coreFile.absolutePath,
+                            gamePath = gamePath,
+                            systemDir = repo.getSystemDir().absolutePath,
+                            saveDir = repo.getSavesDir().absolutePath,
+                            aspectMode = aspectMode,
+                            linearFilter = linearFilter
+                        )
+                        val isAutoFs = frameskip == "auto"
+                        val parsedBaseFs = if (isAutoFs) 0 else (frameskip.toIntOrNull() ?: 0).coerceIn(0, 4)
+                        val gameSizeBytes = withContext(Dispatchers.IO) { File(gamePath).length() }
+                        val safeCacheIso = cacheIsoInRam &&
+                            deviceProfile.totalRamGb >= 6.0f &&
+                            gameSizeBytes in 1L..(1400L * 1024L * 1024L)
+
+                        // Lock system game FPS to LEGO Indiana Jones 1 & 2 PSP native 30 FPS (29.970 Hz)
+                        LibretroNative.setTargetFps(targetFps)
+                        LibretroNative.setAutoFrameskipConfig(parsedBaseFs, isAutoFs)
+                        LibretroNative.setCoreVar("ppsspp_cpu_core", "jit")
+                        LibretroNative.setCoreVar("ppsspp_locked_cpu_speed", "off")
+                        LibretroNative.setCoreVar("ppsspp_software_rendering", "disabled")
+                        LibretroNative.setCoreVar("ppsspp_hardware_tessellation", "disabled")
+                        LibretroNative.setCoreVar("ppsspp_texture_deposterize", "disabled")
+                        LibretroNative.setCoreVar("ppsspp_force_lag_sync", "disabled")
+                        LibretroNative.setCoreVar("ppsspp_force_max_fps", "disabled")
+                        LibretroNative.setCoreVar("ppsspp_frame_duplication", "disabled")
+                        LibretroNative.setCoreVar("ppsspp_disable_range_culling", "disabled")
+                        LibretroNative.setCoreVar("ppsspp_inflight_frames", "up to 1")
+                        LibretroNative.setAudioRoute(latestAudioRoute.nativeCode)
+                        LibretroNative.setAudioConfig(
+                            mode = initialAudioSettings.audioModeInt(),
+                            volume = initialAudioVolume,
+                            muted = initialAudioMuted
+                        )
+                        LibretroNative.setCoreVar("ppsspp_audio_latency", initialAudioSettings.ppssppAudioLatencyValue())
+                        LibretroNative.setCoreVar(
+                            "ppsspp_rendering_mode",
+                            if (renderingMode.contains("skip", ignoreCase = true)) "nonbuffered" else "buffered"
+                        )
+                        LibretroNative.setCoreVar("ppsspp_internal_resolution", resolution)
+                        LibretroNative.setCoreVar("ppsspp_frameskiptype", "number of frames")
+                        LibretroNative.setCoreVar("ppsspp_frameskip", if (parsedBaseFs == 0) "off" else parsedBaseFs.toString())
+                        LibretroNative.setCoreVar("ppsspp_auto_frameskip", if (isAutoFs) "enabled" else "disabled")
+                        LibretroNative.setCoreVar("ppsspp_io_timing_method", "fast")
+                        LibretroNative.setCoreVar("ppsspp_separate_io_thread", "enabled")
+                        LibretroNative.setCoreVar("ppsspp_cache_iso", if (safeCacheIso) "enabled" else "disabled")
+                        LibretroNative.setCoreVar("ppsspp_lazy_texture_caching", if (lazyTexCache) "enabled" else "disabled")
+                        LibretroNative.setCoreVar("ppsspp_retain_changed_textures", "disabled")
+                        LibretroNative.setCoreVar("ppsspp_skip_gpu_readbacks", "skip")
+                        LibretroNative.setCoreVar("ppsspp_disable_slow_framebuffer_effects", if (disableSlowEffects) "enabled" else "disabled")
+                        LibretroNative.setCoreVar(
+                            "ppsspp_lower_resolution_for_effects",
+                            when {
+                                disableSlowEffects -> "aggressive"
+                                deviceTier == "BALANCED" -> "balanced"
+                                else -> "off"
+                            }
+                        )
+                        LibretroNative.setCoreVar("ppsspp_block_transfer_gpu", "enabled")
+                        LibretroNative.setCoreVar("ppsspp_unsafe_func_replacements", "enabled")
+                        LibretroNative.setCoreVar("ppsspp_software_skinning", if (swSkinning) "enabled" else "disabled")
+                        LibretroNative.setCoreVar("ppsspp_gpu_hardware_transform", if (hwTransform) "enabled" else "disabled")
+                        LibretroNative.setCoreVar("ppsspp_vertex_cache", if (vertexCache) "enabled" else "disabled")
+                        LibretroNative.setCoreVar("ppsspp_fast_memory", if (fastMemory) "enabled" else "disabled")
+                        LibretroNative.setCoreVar("ppsspp_ignore_bad_memory_access", "enabled")
+                        LibretroNative.setCoreVar("ppsspp_spline_quality", if (deviceTier == "HIGH") "medium" else "low")
+                        LibretroNative.setCoreVar("ppsspp_texture_filtering", if (linearFilter) "auto" else "nearest")
+                        LibretroNative.setCoreVar("ppsspp_texture_scaling_level", "off")
+                        LibretroNative.setCoreVar("ppsspp_texture_anisotropic_filtering", if (deviceTier == "HIGH") "4x" else "off")
+                        LibretroNative.setCoreVar("ppsspp_button_preference", "cross")
+                        isPreparingEngine = false
+                        readyToMountGl = true
+                    } catch (t: Throwable) {
+                        engineRunning = false
+                        isPreparingEngine = false
+                        loadingOverlayVisible = false
+                        Toast.makeText(
+                            this@EmulationActivity,
+                            "Gagal menyiapkan engine native: ${t.localizedMessage ?: "error"}",
+                            Toast.LENGTH_LONG
+                        ).show()
+                        finish()
+                    }
+                }
 
                 fun applyAndPersistAudio(newMode: String, newVol: Float, newMuted: Boolean) {
                     val safeMode = GraphicsSettings.sanitizeAudioMode(newMode)
@@ -325,12 +396,18 @@ class EmulationActivity : ComponentActivity() {
                 }
 
                 fun refreshSaveUi() {
-                    saveSlots = repo.listSaveSlots(gameName)
-                    memcardSummary = buildMemcardSummary()
+                    lifecycleScope.launch(Dispatchers.IO) {
+                        val slots = repo.listSaveSlots(gameName)
+                        val summary = buildMemcardSummary()
+                        withContext(Dispatchers.Main) {
+                            saveSlots = slots
+                            memcardSummary = summary
+                        }
+                    }
                 }
 
                 BackHandler {
-                    if (previewMode) {
+                    if (previewMode || loadingOverlayVisible) {
                         finish()
                     } else if (!showMenu) {
                         pendingAutoLoadDone = true
@@ -361,15 +438,15 @@ class EmulationActivity : ComponentActivity() {
                         .fillMaxSize()
                         .background(Color.Black)
                 ) {
-                    if (canRunNative && engineRunning) {
+                    if (canAttemptNative && readyToMountGl && engineRunning) {
                         AndroidView(
                             modifier = Modifier.fillMaxSize(),
                             factory = { ctx ->
                                 GLSurfaceView(ctx).apply {
-                                    setEGLContextClientVersion(deviceProfile.glesMajor)
+                                    setEGLContextClientVersion(resolvedGlesMajor)
                                     preserveEGLContextOnPause = true
                                     // Hardware DPU upscales 720p backbuffer for free — slashes Mali bandwidth by ~60%
-                                    val useScaledSurface = resolution == "480x272" || deviceTier != "HIGH"
+                                    val useScaledSurface = resolution == "480x272" || resolvedDeviceTier != "HIGH"
                                     if (useScaledSurface) {
                                         val dm = ctx.resources.displayMetrics
                                         val longSide = maxOf(dm.widthPixels, dm.heightPixels).coerceAtLeast(1)
@@ -401,9 +478,17 @@ class EmulationActivity : ComponentActivity() {
                                             if (ok) {
                                                 coreReadyForSaves = true
                                                 framesRendered = 0
+                                                runOnUiThread {
+                                                    loadingStageRes = if (hasAutoLoadTarget) {
+                                                        R.string.loading_stage_autoload
+                                                    } else {
+                                                        R.string.loading_stage_first_frame
+                                                    }
+                                                }
                                             } else {
                                                 val err = LibretroNative.getLastError()
                                                 runOnUiThread {
+                                                    loadingOverlayVisible = false
                                                     Toast.makeText(
                                                         ctx,
                                                         if (err.isNotBlank()) err else "Gagal memuat game PSP!",
@@ -422,6 +507,9 @@ class EmulationActivity : ComponentActivity() {
                                             LibretroNative.onDrawFrame()
                                             if (coreReadyForSaves) {
                                                 framesRendered++
+                                                if (!hasAutoLoadTarget && framesRendered == 2) {
+                                                    runOnUiThread { loadingOverlayVisible = false }
+                                                }
                                                 if (!pendingAutoLoadDone && framesRendered >= 15) {
                                                     pendingAutoLoadDone = true
                                                     if (repo.getAutoLoadOnStart()) {
@@ -439,6 +527,7 @@ class EmulationActivity : ComponentActivity() {
                                                             }
                                                         }
                                                     }
+                                                    runOnUiThread { loadingOverlayVisible = false }
                                                 }
                                             }
                                         }
@@ -448,7 +537,7 @@ class EmulationActivity : ComponentActivity() {
                                 }
                             }
                         )
-                    } else {
+                    } else if (!canAttemptNative) {
                         // Safe Diagnostic / Interactive Controller Preview Mode
                         Image(
                             painter = painterResource(R.drawable.img_bg_launcher),
@@ -555,6 +644,78 @@ class EmulationActivity : ComponentActivity() {
                         }
                     }
 
+                    AnimatedVisibility(
+                        visible = loadingOverlayVisible || isPreparingEngine,
+                        exit = fadeOut(animationSpec = tween(durationMillis = 320))
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(TempleObsidian)
+                                .testTag("emulation_loading_overlay")
+                        ) {
+                            Image(
+                                painter = painterResource(R.drawable.img_bg_launcher),
+                                contentDescription = null,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .alpha(0.28f)
+                            )
+                            Column(
+                                modifier = Modifier
+                                    .align(Alignment.Center)
+                                    .padding(horizontal = 32.dp)
+                                    .background(TempleObsidian.copy(alpha = 0.86f), TempleShape)
+                                    .border(1.dp, TempleGoldBorder, TempleShape)
+                                    .padding(horizontal = 28.dp, vertical = 22.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally
+                            ) {
+                                Image(
+                                    painter = painterResource(R.drawable.ic_app_logo),
+                                    contentDescription = stringResource(R.string.cd_app_logo),
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier
+                                        .size(60.dp)
+                                        .clip(RoundedCornerShape(14.dp))
+                                        .border(1.5.dp, TempleGold, RoundedCornerShape(14.dp))
+                                )
+                                Spacer(Modifier.height(14.dp))
+                                Text(
+                                    text = stringResource(R.string.loading_title),
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = TempleGoldBright,
+                                    fontWeight = FontWeight.Bold,
+                                    textAlign = TextAlign.Center
+                                )
+                                Spacer(Modifier.height(4.dp))
+                                Text(
+                                    text = stringResource(loadingStageRes),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = ParchmentSecondary,
+                                    textAlign = TextAlign.Center
+                                )
+                                Spacer(Modifier.height(14.dp))
+                                CircularProgressIndicator(
+                                    color = TempleGold,
+                                    trackColor = TempleGoldBorder.copy(alpha = 0.25f),
+                                    strokeWidth = 3.dp,
+                                    modifier = Modifier.size(30.dp)
+                                )
+                                Spacer(Modifier.height(14.dp))
+                                Text(
+                                    text = stringResource(R.string.loading_tip),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = JungleEmerald,
+                                    textAlign = TextAlign.Center,
+                                    modifier = Modifier
+                                        .background(JungleEmerald.copy(alpha = 0.14f), TemplePillShape)
+                                        .padding(horizontal = 12.dp, vertical = 5.dp)
+                                )
+                            }
+                        }
+                    }
+
                     if (showMenu) {
                         InGameMenuDialog(
                             gameTitle = gameTitle,
@@ -567,6 +728,7 @@ class EmulationActivity : ComponentActivity() {
                             onAudioVolumeChange = { applyAndPersistAudio(audioMode, it, audioMuted) },
                             audioMuted = audioMuted,
                             onAudioMutedChange = { applyAndPersistAudio(audioMode, audioVolume, it) },
+                            audioRoute = activeAudioRoute,
                             saveSlots = saveSlots,
                             selectedSlot = selectedSlot,
                             onSelectSlot = { slot ->
@@ -766,6 +928,7 @@ class EmulationActivity : ComponentActivity() {
 
     override fun onPause() {
         super.onPause()
+        audioRouteMonitor?.stop()
         if (engineRunning) {
             LibretroNative.setPaused(true)
             if (!savedThisPause) {
@@ -814,12 +977,14 @@ class EmulationActivity : ComponentActivity() {
         savedThisPause = false
         hideSystemBars()
         lockDisplayTo60Hz()
+        audioRouteMonitor?.start()
         glView?.onResume()
         if (engineRunning) LibretroNative.setPaused(false)
     }
 
     override fun onDestroy() {
         super.onDestroy()
+        audioRouteMonitor?.stop()
         if (engineRunning) {
             LibretroNative.shutdown()
             engineRunning = false

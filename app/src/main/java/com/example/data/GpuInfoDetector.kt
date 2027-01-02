@@ -1,11 +1,13 @@
 package com.example.data
 
+import android.content.Context
 import android.opengl.EGL14
 import android.opengl.EGLConfig
 import android.opengl.EGLContext
 import android.opengl.EGLDisplay
 import android.opengl.EGLSurface
 import android.opengl.GLES20
+import android.os.Build
 
 data class GpuInfo(
     val renderer: String,
@@ -34,8 +36,42 @@ data class GpuInfo(
 
 object GpuInfoDetector {
 
+    private const val PREFS_NAME = "lego_indiana_jones_gpu_cache"
+    private const val KEY_FINGERPRINT = "build_fingerprint"
+    private const val KEY_RENDERER = "renderer"
+    private const val KEY_VENDOR = "vendor"
+    private const val KEY_GL_VERSION = "gl_version"
+    private const val KEY_GLES_MAJOR = "gles_major"
+
     @Volatile
     private var cached: GpuInfo? = null
+
+    fun detect(
+        context: Context,
+        fallbackGlesMajor: Int = 3,
+        fallbackGlesVersion: String = "3.0"
+    ): GpuInfo {
+        cached?.let { return it }
+        synchronized(this) {
+            cached?.let { return it }
+            readPersistedCache(context)?.let { persisted ->
+                cached = persisted
+                return persisted
+            }
+            val result = queryEglGpuInfo() ?: GpuInfo(
+                renderer = "GPU Sistem",
+                vendor = "",
+                glVersion = "OpenGL ES $fallbackGlesVersion",
+                glesMajor = fallbackGlesMajor,
+                detected = false
+            )
+            if (result.detected) {
+                cached = result
+                writePersistedCache(context, result)
+            }
+            return result
+        }
+    }
 
     fun detect(fallbackGlesMajor: Int = 3, fallbackGlesVersion: String = "3.0"): GpuInfo {
         cached?.let { return it }
@@ -53,6 +89,46 @@ object GpuInfoDetector {
             }
             return result
         }
+    }
+
+    internal fun readPersistedCache(context: Context, expectedFingerprint: String = Build.FINGERPRINT): GpuInfo? {
+        return try {
+            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val savedFp = prefs.getString(KEY_FINGERPRINT, null)
+            if (savedFp.isNullOrBlank() || savedFp != expectedFingerprint) return null
+            val renderer = prefs.getString(KEY_RENDERER, null)?.trim().orEmpty()
+            if (renderer.isBlank()) return null
+            val vendor = prefs.getString(KEY_VENDOR, null)?.trim().orEmpty()
+            val glVersion = prefs.getString(KEY_GL_VERSION, null)?.trim().orEmpty()
+            val glesMajor = prefs.getInt(KEY_GLES_MAJOR, 3).coerceIn(2, 3)
+            GpuInfo(
+                renderer = renderer,
+                vendor = vendor,
+                glVersion = glVersion.ifBlank { "OpenGL ES $glesMajor.0" },
+                glesMajor = glesMajor,
+                detected = true
+            )
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    internal fun writePersistedCache(
+        context: Context,
+        info: GpuInfo,
+        fingerprint: String = Build.FINGERPRINT
+    ) {
+        if (!info.detected || info.renderer.isBlank()) return
+        try {
+            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putString(KEY_FINGERPRINT, fingerprint)
+                .putString(KEY_RENDERER, info.renderer)
+                .putString(KEY_VENDOR, info.vendor)
+                .putString(KEY_GL_VERSION, info.glVersion)
+                .putInt(KEY_GLES_MAJOR, info.glesMajor.coerceIn(2, 3))
+                .apply()
+        } catch (_: Throwable) {}
     }
 
     private fun queryEglGpuInfo(): GpuInfo? {

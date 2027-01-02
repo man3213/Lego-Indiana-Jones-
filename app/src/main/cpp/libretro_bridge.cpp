@@ -36,6 +36,7 @@ namespace {
 
     // Default = ultra_low (Fokus Nol Delay) tuned for 30 FPS (~33.4 ms) chunk delivery @ 48 kHz
     std::atomic<int> g_audio_mode{0};                   // 0=ultra_low, 1=balanced, 2=safe
+    std::atomic<int> g_audio_route{0};                  // 0=speaker, 1=wired headset, 2=bluetooth
     std::atomic<float> g_audio_target_gain{1.0f};       // 0.0..1.5 master volume
     std::atomic<bool> g_audio_muted{false};
     std::atomic<bool> g_audio_reopen_req{false};
@@ -53,6 +54,7 @@ namespace {
     std::atomic<size_t> g_ring_read{0};
     std::atomic<bool> g_audio_primed{false};
     std::atomic<bool> g_ring_reset_req{false};
+    std::atomic<bool> g_ring_trim_req{false};
     std::atomic<bool> g_resample_reset_req{false};
 
     // Audio thread state (consumer only)
@@ -74,6 +76,7 @@ namespace {
     float g_hist_r[4] = {0.f, 0.f, 0.f, 0.f};
     bool g_hist_seeded = false;
     double g_drc_ema = 0.0;
+    double g_clock_err_ema = 0.0;
     double g_chunk_ms_ema = 33.367;
 
     inline size_t ring_available_read() {
@@ -85,18 +88,41 @@ namespace {
     }
 
     inline int audio_base_burst_mult(int mode) {
-        return (mode == 2) ? 4 : (mode == 1) ? 3 : 2;
+        int base = (mode == 2) ? 4 : (mode == 1) ? 3 : 2;
+        if (g_audio_route.load(std::memory_order_relaxed) == 2) {
+            base += 2; // Automatic anti-crackle cushion for Bluetooth output
+        }
+        return base;
     }
 
     inline int audio_max_burst_mult(int mode) {
-        return (mode == 2) ? 6 : (mode == 1) ? 5 : 4;
+        int maxM = (mode == 2) ? 6 : (mode == 1) ? 5 : 4;
+        if (g_audio_route.load(std::memory_order_relaxed) == 2) {
+            maxM += 2;
+        }
+        return maxM;
     }
 
     inline void update_audio_thresholds(int32_t actualRate, bool chunk30fps) {
         if (actualRate < 16000 || actualRate > 96000) actualRate = 48000;
         const int mode = g_audio_mode.load(std::memory_order_relaxed);
+        const bool isBt = (g_audio_route.load(std::memory_order_relaxed) == 2);
         int64_t preMs, tgtMs, maxMs;
-        if (mode == 2) {
+        if (isBt) {
+            if (mode == 2) {
+                preMs = chunk30fps ? 68 : 48;
+                tgtMs = chunk30fps ? 85 : 60;
+                maxMs = chunk30fps ? 165 : 120;
+            } else if (mode == 1) {
+                preMs = chunk30fps ? 52 : 38;
+                tgtMs = chunk30fps ? 66 : 48;
+                maxMs = chunk30fps ? 130 : 96;
+            } else {
+                preMs = chunk30fps ? 40 : 28;
+                tgtMs = chunk30fps ? 52 : 38;
+                maxMs = chunk30fps ? 100 : 78;
+            }
+        } else if (mode == 2) {
             // safe (Anti-Gremesek)
             preMs = chunk30fps ? 48 : 32;
             tgtMs = chunk30fps ? 58 : 40;
@@ -107,7 +133,7 @@ namespace {
             tgtMs = chunk30fps ? 42 : 28;
             maxMs = chunk30fps ? 85 : 60;
         } else {
-            // ultra_low (Fokus Nol Delay — default)
+            // ultra_low (Fokus Nol Delay — speaker & wired headset default)
             preMs = chunk30fps ? 20 : 14;
             tgtMs = chunk30fps ? 26 : 18;
             maxMs = chunk30fps ? 55 : 42;
@@ -115,9 +141,9 @@ namespace {
         size_t prebuf = (size_t)((int64_t)actualRate * preMs / 1000);
         size_t target = (size_t)((int64_t)actualRate * tgtMs / 1000);
         size_t maxLat = (size_t)((int64_t)actualRate * maxMs / 1000);
-        g_audio_prebuffer_frames.store(std::min<size_t>(4096, std::max<size_t>(384, prebuf)), std::memory_order_relaxed);
-        g_audio_target_frames.store(std::min<size_t>(4608, std::max<size_t>(512, target)), std::memory_order_relaxed);
-        g_audio_max_latency_frames.store(std::min<size_t>(8192, std::max<size_t>(1536, maxLat)), std::memory_order_relaxed);
+        g_audio_prebuffer_frames.store(std::min<size_t>(5120, std::max<size_t>(384, prebuf)), std::memory_order_relaxed);
+        g_audio_target_frames.store(std::min<size_t>(6144, std::max<size_t>(512, target)), std::memory_order_relaxed);
+        g_audio_max_latency_frames.store(std::min<size_t>(12288, std::max<size_t>(1536, maxLat)), std::memory_order_relaxed);
         g_audio_chunk_30fps.store(chunk30fps, std::memory_order_relaxed);
     }
 
@@ -127,6 +153,7 @@ namespace {
         g_ring_write.store(0, std::memory_order_release);
         g_audio_primed.store(false, std::memory_order_release);
         g_ring_reset_req.store(false, std::memory_order_release);
+        g_ring_trim_req.store(false, std::memory_order_release);
         g_resample_reset_req.store(false, std::memory_order_release);
         g_last_l = 0;
         g_last_r = 0;
@@ -136,12 +163,15 @@ namespace {
         for (int i = 0; i < 4; ++i) { g_hist_l[i] = 0.f; g_hist_r[i] = 0.f; }
         g_hist_seeded = false;
         g_drc_ema = 0.0;
+        g_clock_err_ema = 0.0;
     }
 
     inline void ring_reset() {
         g_audio_primed.store(false, std::memory_order_release);
         g_ring_reset_req.store(true, std::memory_order_release);
+        g_ring_trim_req.store(false, std::memory_order_release);
         g_resample_reset_req.store(true, std::memory_order_release);
+        g_clock_err_ema = 0.0;
     }
 
     inline int16_t soft_clip_pcm16(float v) {
@@ -368,8 +398,9 @@ namespace {
         bool did_fade = (g_reprime_fade_left > 0);
         int16_t fade_l = g_last_l;
         int16_t fade_r = g_last_r;
-        // Emergency safety valve only (DRC keeps ring glued tightly to target)
-        if (avail > maxLat) {
+        // Smoothly trim stale excess audio after a thermal hitch/stall or emergency overflow
+        const bool trimRequested = g_ring_trim_req.exchange(false, std::memory_order_acq_rel);
+        if (avail > maxLat || (trimRequested && avail > target + (target / 2))) {
             size_t skip = avail - target;
             r += skip;
             avail -= skip;
@@ -514,7 +545,7 @@ namespace {
         g_last_xrun_count = p_aaudio_get_xruns ? p_aaudio_get_xruns(g_audio_stream) : 0;
         const int mode = g_audio_mode.load(std::memory_order_relaxed);
         const int baseMult = audio_base_burst_mult(mode);
-        int32_t desired = std::min(2048, std::max(burst * 2, burst * baseMult));
+        int32_t desired = std::min(3072, std::max(burst * 2, burst * baseMult));
         g_hal_buf_frames = desired;
         if (p_aaudio_set_buf_size) {
             p_aaudio_set_buf_size(g_audio_stream, desired);
@@ -1249,6 +1280,15 @@ RETRO_JNI(void, setAudioConfig)(JNIEnv*, jobject, jint mode, jfloat volume, jboo
     LOGI("Audio config updated: mode=%d vol=%.2f muted=%d", safeMode, safeVol, muted ? 1 : 0);
 }
 
+RETRO_JNI(void, setAudioRoute)(JNIEnv*, jobject, jint route) {
+    int safeRoute = (route < 0) ? 0 : (route > 2 ? 2 : route);
+    int prevRoute = g_audio_route.exchange(safeRoute, std::memory_order_relaxed);
+    if (prevRoute != safeRoute) {
+        g_audio_retune_req.store(true, std::memory_order_release);
+        LOGI("Audio output route updated: %d -> %d (retuning buffer)", prevRoute, safeRoute);
+    }
+}
+
 RETRO_JNI(void, setCoreVar)(JNIEnv *env, jobject, jstring key, jstring value) {
     std::lock_guard<std::mutex> lock(g_mutex);
     std::string k = jstring_to_std(env, key);
@@ -1376,7 +1416,11 @@ RETRO_JNI(void, onSurfaceChanged)(JNIEnv*, jobject, jint w, jint h) {
 }
 
 RETRO_JNI(void, onDrawFrame)(JNIEnv*, jobject) {
-    if (!g_game_loaded.load(std::memory_order_relaxed) || !p_retro_run || g_paused.load(std::memory_order_relaxed)) {
+    if (!g_game_loaded.load(std::memory_order_relaxed) || !p_retro_run) {
+        return;
+    }
+    if (g_paused.load(std::memory_order_relaxed)) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(16));
         return;
     }
 
@@ -1394,34 +1438,37 @@ RETRO_JNI(void, onDrawFrame)(JNIEnv*, jobject) {
         bool chunk30 = g_audio_chunk_30fps.load(std::memory_order_relaxed);
         update_audio_thresholds(outRate, chunk30);
         if (g_audio_stream && p_aaudio_set_buf_size && g_hal_burst_frames > 0) {
-            int32_t desired = std::min(2048, std::max(g_hal_burst_frames * 2, g_hal_burst_frames * audio_base_burst_mult(mode)));
+            int32_t desired = std::min(3072, std::max(g_hal_burst_frames * 2, g_hal_burst_frames * audio_base_burst_mult(mode)));
             g_hal_buf_frames = desired;
             p_aaudio_set_buf_size(g_audio_stream, desired);
         }
         g_audio_primed.store(false, std::memory_order_release);
+        g_clock_err_ema = 0.0;
         g_last_xrun_seen_time = std::chrono::steady_clock::now();
     }
 
     auto now = std::chrono::steady_clock::now();
-    int64_t callDtNs = 16666667LL;
     if (!g_clock_ready.load(std::memory_order_acquire)) {
         g_next_tick_time = now;
         g_last_draw_call = now;
+        g_clock_err_ema = 0.0;
         g_clock_ready.store(true, std::memory_order_release);
     } else {
-        callDtNs = std::chrono::duration_cast<std::chrono::nanoseconds>(now - g_last_draw_call).count();
         g_last_draw_call = now;
     }
 
-    // Strict real-time 1.00x monotonic lock (ground-truth audio clock + 29.970 FPS native fallback).
-    // Mathematically prevents 2x double-speed on 30 FPS games (like LEGO Indiana Jones 1 & 2 PSP) and
-    // prevents drift on 60/90/120/144Hz displays.
+    // True 30 FPS idle-sleep pacing (anti-thermal-throttle):
+    // Do NOT swap duplicate cached frames at 60/120 Hz. Sleep cleanly until just before the next
+    // native 29.970 FPS tick so GPU/CPU rest between frames and avoid heating up after minutes.
     if (now + std::chrono::nanoseconds(PSP_JITTER_NS) < g_next_tick_time) {
-        present_cached_frame();
-        if (callDtNs >= 0 && callDtNs < 4000000LL) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        int64_t waitNs = std::chrono::duration_cast<std::chrono::nanoseconds>(g_next_tick_time - now).count() - 1500000LL;
+        if (waitNs > 1000000LL) {
+            int64_t sleepNs = std::min<int64_t>(waitNs, 30000000LL);
+            std::this_thread::sleep_for(std::chrono::nanoseconds(sleepNs));
         }
-        return;
+        if (g_paused.load(std::memory_order_relaxed) || !g_game_loaded.load(std::memory_order_relaxed)) {
+            return;
+        }
     }
 
     g_presented_this_call = false;
@@ -1453,9 +1500,24 @@ RETRO_JNI(void, onDrawFrame)(JNIEnv*, jobject) {
         }
     }
 
+    // Closed-loop ring-fill-coupled clock pacing: gently steer stepNs ±2% toward target ring fill
+    // to eliminate cumulative crystal/oscillator audio drift over 5–60 minute play sessions.
+    const size_t curAvail = ring_available_read();
+    const size_t curTarget = g_audio_target_frames.load(std::memory_order_relaxed);
+    if (g_audio_primed.load(std::memory_order_relaxed) && curTarget > 0) {
+        double fillErr = ((double)curAvail - (double)curTarget) / (double)curTarget;
+        if (fillErr > 1.0) fillErr = 1.0;
+        if (fillErr < -1.0) fillErr = -1.0;
+        if (std::fabs(fillErr) < 0.08) fillErr = 0.0;
+        g_clock_err_ema = g_clock_err_ema * 0.90 + fillErr * 0.10;
+        double steer = std::max(-0.02, std::min(0.02, g_clock_err_ema * 0.02));
+        stepNs = (int64_t)std::llround((double)stepNs * (1.0 + steer));
+        stepNs = std::min(PSP_MAX_STEP_NS, std::max(PSP_MIN_STEP_NS, stepNs));
+    }
+
     // Bidirectional self-healing AAudio HAL buffer tuning off the real-time thread:
-    // steps UP +1 burst on XRun spikes (with cooldown) and gently steps back DOWN toward base
-    // (2x burst in ultra_low) after 8s clean so a single hitch never locks latency high permanently.
+    // steps UP +1 burst on XRun spikes (with cooldown) and gently steps back DOWN toward route base
+    // after 8s clean so a single hitch never locks latency high permanently.
     if (g_audio_stream && p_aaudio_get_xruns && p_aaudio_set_buf_size && g_hal_burst_frames > 0) {
         const int mode = g_audio_mode.load(std::memory_order_relaxed);
         const int32_t minBuf = std::max(g_hal_burst_frames * 2, g_hal_burst_frames * audio_base_burst_mult(mode));
@@ -1482,10 +1544,15 @@ RETRO_JNI(void, onDrawFrame)(JNIEnv*, jobject) {
         }
     }
 
-    // Advance absolute 1.00x deadline and clamp if lagged > 2 native frames (no fast-forward burst)
+    // Advance absolute 1.00x deadline and clamp if lagged > 2 native frames (no fast-forward burst).
+    // Also request smooth click-free trimming of excess stale queued audio after a stall/hitch.
     g_next_tick_time += std::chrono::nanoseconds(stepNs);
     if (runEnd > g_next_tick_time + std::chrono::nanoseconds(PSP_MAX_LAG_NS)) {
         g_next_tick_time = runEnd;
+        g_clock_err_ema = 0.0;
+        if (curTarget > 0 && curAvail > curTarget + (curTarget / 2)) {
+            g_ring_trim_req.store(true, std::memory_order_release);
+        }
     }
 
     // Adaptive auto frameskip governor (only active when user explicitly turns Auto on; tuned for 30 FPS budget)

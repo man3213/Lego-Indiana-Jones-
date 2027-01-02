@@ -157,6 +157,7 @@ class LauncherRepository(private val context: Context) {
         const val AUTO_SAVE_SLOT = 99
         const val MANUAL_SAVE_SLOT_COUNT = 5
         private const val SAVE_PREFS_NAME = "lego_indiana_jones_save_prefs"
+        private const val DISC_CACHE_PREFS_NAME = "lego_indiana_jones_disc_cache"
         private const val KEY_AUTO_SAVE_EXIT = "auto_save_on_exit"
         private const val KEY_AUTO_LOAD_START = "auto_load_on_start"
         private const val KEY_ACTIVE_SAVE_SLOT = "active_save_slot"
@@ -164,6 +165,10 @@ class LauncherRepository(private val context: Context) {
 
     private val savePrefs by lazy {
         context.getSharedPreferences(SAVE_PREFS_NAME, Context.MODE_PRIVATE)
+    }
+
+    private val discCachePrefs by lazy {
+        context.getSharedPreferences(DISC_CACHE_PREFS_NAME, Context.MODE_PRIVATE)
     }
 
     private object Keys {
@@ -180,6 +185,7 @@ class LauncherRepository(private val context: Context) {
         val LAZY_TEX_CACHE = booleanPreferencesKey("lazy_tex_cache")
         val SW_SKINNING = booleanPreferencesKey("sw_skinning")
         val CACHE_ISO = booleanPreferencesKey("cache_iso")
+        val CACHE_ISO_DISABLED_V2 = booleanPreferencesKey("cache_iso_disabled_v2")
         val SHOW_FPS = booleanPreferencesKey("show_fps")
         val DRIVER = stringPreferencesKey("driver_name")
         val VIRTUAL_PAD = booleanPreferencesKey("virtual_pad")
@@ -220,7 +226,11 @@ class LauncherRepository(private val context: Context) {
             disableSlowEffects = prefs[Keys.DISABLE_SLOW_EFFECTS] ?: true,
             lazyTextureCaching = prefs[Keys.LAZY_TEX_CACHE] ?: true,
             softwareSkinning = prefs[Keys.SW_SKINNING] ?: true,
-            cacheIsoInRam = prefs[Keys.CACHE_ISO] ?: false,
+            cacheIsoInRam = if (prefs[Keys.CACHE_ISO_DISABLED_V2] == true) {
+                prefs[Keys.CACHE_ISO] ?: false
+            } else {
+                false
+            },
             showFps = false,
             activeDriverName = prefs[Keys.DRIVER] ?: GraphicsSettings.DEFAULT_DRIVER_NAME,
             showVirtualPad = prefs[Keys.VIRTUAL_PAD] ?: true,
@@ -250,6 +260,7 @@ class LauncherRepository(private val context: Context) {
             p[Keys.LAZY_TEX_CACHE] = s.lazyTextureCaching
             p[Keys.SW_SKINNING] = s.softwareSkinning
             p[Keys.CACHE_ISO] = s.cacheIsoInRam
+            p[Keys.CACHE_ISO_DISABLED_V2] = true
             p[Keys.SHOW_FPS] = false
             p[Keys.DRIVER] = s.activeDriverName
             p[Keys.VIRTUAL_PAD] = s.showVirtualPad
@@ -344,6 +355,77 @@ class LauncherRepository(private val context: Context) {
         savePrefs.edit().putInt(KEY_ACTIVE_SAVE_SLOT, safe).apply()
     }
 
+    internal fun validateGameFileCached(file: File, originalName: String = file.name): LegoIndianaJonesCheck {
+        if (!file.exists() || file.length() < 64L) {
+            clearCachedValidation(file.absolutePath)
+            return LegoIndianaJonesCheck.Rejected("File rusak atau terlalu kecil.")
+        }
+        val pathKey = file.absolutePath
+        val size = file.length()
+        val mtime = file.lastModified()
+        getCachedValidation(pathKey, size, mtime)?.let { return it }
+
+        val fresh = LegoIndianaJonesValidator.validateFile(file, originalName)
+        if (fresh is LegoIndianaJonesCheck.Valid || fresh is LegoIndianaJonesCheck.Rejected) {
+            putCachedValidation(pathKey, size, mtime, fresh)
+        }
+        return fresh
+    }
+
+    internal fun getCachedValidation(path: String, sizeBytes: Long, lastModifiedMs: Long): LegoIndianaJonesCheck? {
+        val raw = discCachePrefs.getString(discCacheKey(path), null) ?: return null
+        val parts = raw.split('\t')
+        if (parts.size < 4) return null
+        val cachedSize = parts[0].toLongOrNull() ?: return null
+        val cachedMtime = parts[1].toLongOrNull() ?: return null
+        if (cachedSize != sizeBytes || cachedMtime != lastModifiedMs) return null
+        return when (parts[2]) {
+            "V" -> if (parts.size >= 6) {
+                LegoIndianaJonesCheck.Valid(
+                    discId = parts[3],
+                    title = parts[4],
+                    edition = parts[5]
+                )
+            } else null
+            "R" -> LegoIndianaJonesCheck.Rejected(
+                reason = parts[3],
+                detectedId = parts.getOrNull(4)?.takeIf { it.isNotEmpty() },
+                detectedTitle = parts.getOrNull(5)?.takeIf { it.isNotEmpty() }
+            )
+            else -> null
+        }
+    }
+
+    private fun putCachedValidation(path: String, sizeBytes: Long, lastModifiedMs: Long, check: LegoIndianaJonesCheck) {
+        val clean = { s: String? -> s.orEmpty().replace('\t', ' ').replace('\n', ' ') }
+        val encoded = when (check) {
+            is LegoIndianaJonesCheck.Valid -> listOf(
+                sizeBytes.toString(),
+                lastModifiedMs.toString(),
+                "V",
+                clean(check.discId),
+                clean(check.title),
+                clean(check.edition)
+            ).joinToString("\t")
+            is LegoIndianaJonesCheck.Rejected -> listOf(
+                sizeBytes.toString(),
+                lastModifiedMs.toString(),
+                "R",
+                clean(check.reason),
+                clean(check.detectedId),
+                clean(check.detectedTitle)
+            ).joinToString("\t")
+            is LegoIndianaJonesCheck.Unknown -> return
+        }
+        discCachePrefs.edit().putString(discCacheKey(path), encoded).apply()
+    }
+
+    internal fun clearCachedValidation(path: String) {
+        discCachePrefs.edit().remove(discCacheKey(path)).apply()
+    }
+
+    private fun discCacheKey(path: String): String = "disc_${path.hashCode()}_${path.length}"
+
     suspend fun listImportedGames(): List<ImportedGame> {
         val prefs = context.dataStore.data.first()
         val supported = setOf("iso", "cso", "pbp", "chd")
@@ -359,7 +441,7 @@ class LauncherRepository(private val context: Context) {
             dir.listFiles()
                 ?.mapNotNull { file ->
                     if (!file.isFile || file.extension.lowercase() !in supported) return@mapNotNull null
-                    val check = LegoIndianaJonesValidator.validateFile(file, file.name)
+                    val check = validateGameFileCached(file, file.name)
                     if (check !is LegoIndianaJonesCheck.Valid) return@mapNotNull null
                     val rawBase = file.nameWithoutExtension
                         .replace('_', ' ')
@@ -431,7 +513,7 @@ class LauncherRepository(private val context: Context) {
     }
 
     fun listDrivers(): List<DriverEntry> {
-        val gpu = GpuInfoDetector.detect()
+        val gpu = GpuInfoDetector.detect(context)
         val builtIn = DriverEntry(
             name = gpu.defaultDriverLabel,
             isBuiltIn = true
@@ -452,6 +534,7 @@ class LauncherRepository(private val context: Context) {
     }
 
     fun deleteGame(game: ImportedGame): Boolean {
+        clearCachedValidation(game.path)
         listSaveSlots(game.name).forEach { slot ->
             val file = File(slot.path)
             if (file.exists()) file.delete()
@@ -497,7 +580,11 @@ class LauncherRepository(private val context: Context) {
         val am = context.getSystemService(ActivityManager::class.java)
         val cfgGlesVer = am?.deviceConfigurationInfo?.glEsVersion ?: "3.0"
         val cfgMajor = if ((am?.deviceConfigurationInfo?.reqGlEsVersion ?: 0x00020000) >= 0x00030000) 3 else 2
-        val gpu = GpuInfoDetector.detect(fallbackGlesMajor = cfgMajor, fallbackGlesVersion = cfgGlesVer)
+        val gpu = GpuInfoDetector.detect(
+            context = context,
+            fallbackGlesMajor = cfgMajor,
+            fallbackGlesVersion = cfgGlesVer
+        )
         val abis = Build.SUPPORTED_ABIS.joinToString(", ")
         return EngineStatus(
             bridgeLoaded = LibretroNative.isBridgeAvailable,

@@ -52,9 +52,14 @@ object LibretroNative {
     const val AUDIO_MODE_BALANCED = 1
     const val AUDIO_MODE_SAFE = 2
 
+    const val AUDIO_ROUTE_SPEAKER = 0
+    const val AUDIO_ROUTE_WIRED = 1
+    const val AUDIO_ROUTE_BLUETOOTH = 2
+
     external fun setAutoFrameskipConfig(maxFrameskip: Int, autoEnabled: Boolean)
     external fun setTargetFps(fps: Int)
     external fun setAudioConfig(mode: Int, volume: Float, muted: Boolean)
+    external fun setAudioRoute(route: Int)
     external fun setCoreVar(key: String, value: String)
     external fun getLastError(): String
     external fun onSurfaceCreated(): Boolean

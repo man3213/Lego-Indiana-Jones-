@@ -19,11 +19,14 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.BluetoothAudio
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Headset
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Restore
 import androidx.compose.material.icons.rounded.Save
 import androidx.compose.material.icons.rounded.SdStorage
+import androidx.compose.material.icons.rounded.VolumeUp
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -57,6 +60,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.example.R
+import com.example.data.AudioOutputRoute
 import com.example.data.GraphicsSettings
 import com.example.data.SaveSlotInfo
 import com.example.ui.theme.JungleEmerald
@@ -89,6 +93,7 @@ fun InGameMenuDialog(
     onAudioVolumeChange: (Float) -> Unit = {},
     audioMuted: Boolean = false,
     onAudioMutedChange: (Boolean) -> Unit = {},
+    audioRoute: AudioOutputRoute = AudioOutputRoute.SPEAKER,
     saveSlots: List<SaveSlotInfo>,
     selectedSlot: Int,
     onSelectSlot: (Int) -> Unit,
@@ -143,16 +148,17 @@ fun InGameMenuDialog(
                             horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
                             StatusPill(label = "30 FPS • 1.00×", color = JungleEmerald)
-                            Text(
-                                text = when (audioMode) {
-                                    GraphicsSettings.AUDIO_MODE_BALANCED -> "Audio Seimbang"
-                                    GraphicsSettings.AUDIO_MODE_SAFE -> "Audio Anti-Gremesek"
-                                    else -> "Audio Nol Delay"
+                            StatusPill(
+                                label = when (audioRoute) {
+                                    AudioOutputRoute.BLUETOOTH -> stringResource(R.string.audio_route_bluetooth)
+                                    AudioOutputRoute.WIRED_HEADSET -> stringResource(R.string.audio_route_wired)
+                                    AudioOutputRoute.SPEAKER -> stringResource(R.string.audio_route_speaker)
                                 },
-                                style = MaterialTheme.typography.labelSmall,
-                                color = ParchmentSecondary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
+                                color = when (audioRoute) {
+                                    AudioOutputRoute.BLUETOOTH -> StatusWarning
+                                    AudioOutputRoute.WIRED_HEADSET -> StatusInfo
+                                    AudioOutputRoute.SPEAKER -> JungleEmerald
+                                }
                             )
                         }
                     }
@@ -452,6 +458,47 @@ fun InGameMenuDialog(
                                 modifier = Modifier
                                     .heightIn(min = 48.dp)
                                     .testTag("ingame_audio_mode_$mode")
+                            )
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(TempleObsidian.copy(alpha = 0.58f), TempleBadgeShape)
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = when (audioRoute) {
+                                AudioOutputRoute.BLUETOOTH -> Icons.Rounded.BluetoothAudio
+                                AudioOutputRoute.WIRED_HEADSET -> Icons.Rounded.Headset
+                                AudioOutputRoute.SPEAKER -> Icons.Rounded.VolumeUp
+                            },
+                            contentDescription = null,
+                            tint = when (audioRoute) {
+                                AudioOutputRoute.BLUETOOTH -> StatusWarning
+                                AudioOutputRoute.WIRED_HEADSET -> StatusInfo
+                                AudioOutputRoute.SPEAKER -> JungleEmerald
+                            },
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Column {
+                            Text(
+                                text = when (audioRoute) {
+                                    AudioOutputRoute.BLUETOOTH -> "Output: Bluetooth (Penyangga ekstra anti-gremesek aktif)"
+                                    AudioOutputRoute.WIRED_HEADSET -> "Output: Headset Kabel (Mode responsif ketat aktif)"
+                                    AudioOutputRoute.SPEAKER -> "Output: Speaker HP (Mode responsif ketat aktif)"
+                                },
+                                style = MaterialTheme.typography.labelMedium,
+                                color = ParchmentPrimary,
+                                fontWeight = FontWeight.Medium
+                            )
+                            Text(
+                                text = stringResource(R.string.audio_auto_route_hint),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = ParchmentSecondary
                             )
                         }
                     }

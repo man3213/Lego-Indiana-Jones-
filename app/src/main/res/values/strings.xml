@@ -31,4 +31,14 @@
     <string name="cd_game_cover">Cover game LEGO Indiana Jones</string>
     <string name="cd_background">Latar petualangan kuil Lego Indiana Jones</string>
     <string name="cd_menu">Menu emulasi</string>
+    <string name="loading_title">Menyiapkan Ekspedisi</string>
+    <string name="loading_stage_validate">Memvalidasi file game…</string>
+    <string name="loading_stage_engine">Menyiapkan mesin PSP &amp; shader…</string>
+    <string name="loading_stage_autoload">Memuat progres terakhir…</string>
+    <string name="loading_stage_first_frame">Merender frame pertama…</string>
+    <string name="loading_tip">Kunci 30 FPS • 1.00× aktif • Streaming cepat tanpa beban RAM</string>
+    <string name="audio_route_speaker">Speaker HP</string>
+    <string name="audio_route_wired">Headset Kabel</string>
+    <string name="audio_route_bluetooth">Bluetooth</string>
+    <string name="audio_auto_route_hint">Penyangga otomatis menyesuaikan speaker HP, headset kabel &amp; Bluetooth.</string>
 </resources>
